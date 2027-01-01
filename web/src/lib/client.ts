@@ -1,6 +1,7 @@
 /** The page's calls to its own API routes. */
 import type { Refined } from "./refine.ts";
 import type { Made, RunEvent } from "./steps.ts";
+import { parseRunEvent } from "./steps.ts";
 import type { LangCode } from "./text.ts";
 
 export type Draft = { title: string; body: string };
@@ -37,8 +38,8 @@ export const refine = async (body: Draft & { request: string; model: string; sou
   (await post("/api/refine", json(body))).json();
 
 /** Captures, and passes on each step as the server starts and finishes it. */
-export async function capture(form: FormData, onEvent: (event: RunEvent) => void): Promise<Made> {
-  const res = await post("/api/capture", { body: form });
+export async function capture(form: FormData, onEvent: (event: RunEvent) => void, signal?: AbortSignal): Promise<Made> {
+  const res = await post("/api/capture", { body: form, signal });
   const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
   let rest = "";
   for (;;) {
@@ -47,7 +48,9 @@ export async function capture(form: FormData, onEvent: (event: RunEvent) => void
     const lines = (rest + value).split("\n");
     rest = lines.pop()!;
     for (const line of lines) {
-      const event: RunEvent = JSON.parse(line);
+      const event = parseRunEvent(line);
+      // A step line that isn't one of ours means the stream can't be trusted; nothing is queued.
+      if (!event) throw new Error("The server's steps didn't make sense, so nothing was queued. Try again.");
       if (event.type === "failed") throw new Error(event.error);
       if (event.type === "ready") return event;
       onEvent(event);

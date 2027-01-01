@@ -1,0 +1,137 @@
+namespace marrow
+
+/// Calendar serialization for approved drafts: one all-day event per dated action line, no
+/// reminders, no invented locations. Date reading is the shared `date_read` certainty model, so a
+/// guessed or ambiguous date never becomes an event. Answers "" when the draft holds no dated
+/// action. Mirrors web/src/lib/exports.ts behavior.
+priv fn ics_day(key: u64) -> str {
+    let year = key / 10_000
+    let month = (key % 10_000) / 100
+    let day = key % 100
+    "${year}${two(month)}${two(day)}"
+}
+
+/// The day after `key`: leap years included, so an all-day event spans exactly its day.
+priv fn next_day(key: u64) -> u64 {
+    let year = key / 10_000
+    let month = (key % 10_000) / 100
+    let day = key % 100
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    let last: u64 = if month == 2 {
+        if leap { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+    if day < last { return key + 1 }
+    if month < 12 { return (year * 10_000) + ((month + 1) * 100) + 1 }
+    ((year + 1) * 10_000) + 101
+}
+
+/// RFC 5545 escapes the backslash, the semicolon, the comma and newlines.
+priv fn ics_escape(text: str) -> str {
+    text.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+}
+
+priv const FOLD_OCTETS: u64 = 75
+
+/// Folds one content line to RFC 5545 §3.1: no line longer than 75 octets, a continuation line
+/// starting with a single space, and a break never inside a UTF-8 multi-byte sequence. The space is
+/// part of the 75, so a continuation carries at most 74 octets of content. A reader unfolding the
+/// result by dropping CRLF and the following space gets exactly the original line back.
+///
+/// Splitting is by character, not by byte: a Devanagari character is three octets, so a naive
+/// 75-byte cut would land mid-character and produce text no parser can decode.
+pub fn ics_fold(line: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    // The first line may use 75 octets; each continuation loses one to its leading space.
+    let limit: u64 = FOLD_OCTETS
+    for c in line.chars() {
+        let width = utf8_width(c)
+        if count + width > limit {
+            out.push("\r\n ")
+            limit = FOLD_OCTETS - 1
+            count = 0
+        }
+        out.push_char(c)
+        count = count + width
+    }
+    out
+}
+
+/// How many octets `c` occupies when encoded as UTF-8.
+priv fn utf8_width(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x1_0000 { 3 } else { 4 }
+}
+
+/// The folded form of every line in a multi-line ICS body, joined with CRLF.
+priv fn ics_fold_all(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\r\n") {
+        if line.is_empty() { continue }
+        out.push(ics_fold(line.clone()))
+    }
+    std.text.join(out, "\r\n")
+}
+
+/// The RFC 5545 UTC date-time stamp for a Unix-seconds moment: `YYYYMMDDTHHMMSSZ`. Uses the same
+/// civil-from-days arithmetic as eml_date, so leap years and the 400-year era need no tables.
+priv fn ics_stamp(now_unix: u64) -> str {
+    let days = now_unix / 86_400
+    let secs = now_unix % 86_400
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = era * 400 + yoe + (if month <= 2 { 1 } else { 0 })
+    "${year}${two(month)}${two(day)}T${two(secs / 3_600)}${two((secs % 3_600) / 60)}${two(secs % 60)}Z"
+}
+
+/// A stable document identifier: the first 16 hex characters of blake3(title), so two documents
+/// with different titles never share event identifiers. Keyed by the title alone, because a body
+/// hash would change every UID whenever any unrelated obligation was added or removed.
+priv fn doc_id(title: str) -> str {
+    let hash = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(title)))
+    hash[0..16].clone()
+}
+
+/// A UID's per-action part: blake3 of the action text, truncated. Keyed by the action's own words
+/// rather than its position, so inserting or removing an unrelated obligation above it does not
+/// renumber every later event in the reader's calendar — an iCalendar client treats a changed UID
+/// as a new event and a vanished one as a cancellation.
+priv fn action_id(text: str) -> str {
+    let hash = std.enc.hex_32(std.hash.blake3(std.bytes.of_str(text)))
+    hash[0..12].clone()
+}
+
+/// The whole approved draft as a VCALENDAR. `now_unix` is the DTSTAMP moment in Unix seconds.
+/// Only a date the source states certainly becomes an event, using the shared `date_read` model; an
+/// ambiguous or impossible date stays in the draft and in the checklist, never in a calendar.
+/// Content lines are folded to 75 octets and the result is CRLF throughout.
+pub fn ics_for(title: str, body: str, now_unix: u64) -> str {
+    let stamp = ics_stamp(now_unix)
+    let doc = doc_id(title)
+    let made: u64 = 0
+    let out: str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Marrow//Draft//EN\r\nCALSCALE:GREGORIAN"
+    for line in body.split("\n") {
+        let clean = line.trim()
+        let skip = marker_len(clean)
+        if skip == 0 { continue }
+        let text = clean[skip..clean.len()].clone()
+        let read = read_date(text)
+        if !read_is_certain(read) { continue }
+        let key = read.key
+        made = made + 1
+        let escaped = ics_escape(text)
+        let event = "\r\nBEGIN:VEVENT\r\nUID:${doc}-${action_id(text)}@marrow.local\r\nDTSTAMP:${stamp}\r\nDTSTART;VALUE=DATE:${ics_day(key)}\r\nDTEND;VALUE=DATE:${ics_day(next_day(key))}\r\nSUMMARY:${escaped}\r\nEND:VEVENT"
+        out = "${out}${event}"
+    }
+    if made == 0 { return "" }
+    "${ics_fold_all(out)}\r\nEND:VCALENDAR\r\n"
+}

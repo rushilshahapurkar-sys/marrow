@@ -7,7 +7,7 @@ priv fn queued(title: str, action: Action) -> i64 needs { Db } fails { AppError 
 
 test "approving a draft writes one Markdown file and logs it, once" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive("/Users/me", "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive("/Users/me"), FsWriteLive("/Users/me", "/data") } {
             let id = queued("Reply: to  Landlord!", Action.SaveDraft)?
             let op = approve(id, "/data/drafts")?
             assert op == FileOp { op_type: "save_draft", src_path: "", dst_path: "/data/drafts/1-reply-to-landlord.md" }
@@ -23,7 +23,7 @@ test "approving a draft writes one Markdown file and logs it, once" {
 
 test "a title with no ASCII letters still gets a file name" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive("/Users/me", "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive("/Users/me"), FsWriteLive("/Users/me", "/data") } {
             assert approve(queued("नमस्ते", Action.SaveDraft)?, "/data/drafts")?.dst_path == "/data/drafts/1-draft.md"
         }
     }
@@ -33,12 +33,34 @@ test "approving a move moves the file and logs both paths" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/Users/me")?
         std.sys.write_text("/Users/me/a.pdf", "pdf")?
-        provide { DbLive("/data/marrow.db"), FsWriteLive("/Users/me", "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive("/Users/me"), FsWriteLive("/Users/me", "/data") } {
             let id = queued("File it", Action.MoveFile { src: "/Users/me/a.pdf", dst: "/Users/me/Bills/a.pdf" })?
             let _ = approve(id, "/data/drafts")?
             assert !std.sys.Fs.exists("/Users/me/a.pdf")?
             assert std.sys.Fs.read_text("/Users/me/Bills/a.pdf")? == "pdf"
             assert Db.undo_entries(id)?[0].op == FileOp { op_type: "move_file", src_path: "/Users/me/a.pdf", dst_path: "/Users/me/Bills/a.pdf" }
+        }
+    }
+}
+
+test "undo moves the same file back, and a replaced file is a conflict, not an undo" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/Users/me")?
+        std.sys.write_text("/Users/me/a.pdf", "pdf")?
+        provide { DbLive("/data/marrow.db"), FsReadLive("/Users/me"), FsWriteLive("/Users/me", "/data") } {
+            let id = queued("File it", Action.MoveFile { src: "/Users/me/a.pdf", dst: "/Users/me/Bills/a.pdf" })?
+            let _ = approve(id, "/data/drafts")?
+            let op = undo(id)?
+            assert op.dst_path == "/Users/me/a.pdf"
+            assert std.sys.Fs.read_text("/Users/me/a.pdf")? == "pdf"
+
+            let again = queued("File it", Action.MoveFile { src: "/Users/me/a.pdf", dst: "/Users/me/Bills/a.pdf" })?
+            let _ = approve(again, "/data/drafts")?
+            std.sys.write_text("/Users/me/Bills/a.pdf", "someone else's now")?
+            let kept: Result<FileOp, AppError> = try undo(again)
+            assert kept.err() == .Some(AppError.UndoConflict { id: again })
+            assert std.sys.Fs.read_text("/Users/me/Bills/a.pdf")? == "someone else's now"
+            assert !std.sys.Fs.exists("/Users/me/a.pdf")?
         }
     }
 }
@@ -49,7 +71,7 @@ test "a refused change overwrites nothing, stays pending and leaves no undo reco
         std.sys.Fs.make_dir_all("/etc")?
         std.sys.write_text("/Users/me/a.pdf", "a")?
         std.sys.write_text("/Users/me/b.pdf", "b")?
-        provide { DbLive("/data/marrow.db"), FsWriteLive("/Users/me", "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive("/Users/me"), FsWriteLive("/Users/me", "/data") } {
             for dst in ["/Users/me/b.pdf", "/etc/a.pdf", "/Users/me/../you/a.pdf", "/Users/me/.zshrc", "/Users/me/Library/a.pdf", "/Users/me/LIBRARY/a.pdf"] {
                 let id = queued("Move", Action.MoveFile { src: "/Users/me/a.pdf", dst: dst.clone() })?
                 let got: Result<FileOp, AppError> = try approve(id, "/data/drafts")
@@ -72,15 +94,109 @@ priv layer FsWriteProbe: FsWrite needs { Db } {
         fail AppError.Io { path: path.clone(), detail: "undo records: ${Db.undo_entries(1)?.len()}" }
     }
     fn move_new(src: str, _dst: str) fails { AppError } { fail AppError.Missing { path: src.clone() } }
+    fn has_file(_path: str) -> bool fails { AppError } { false }
+    fn remove(_path: str) fails { AppError } { fail AppError.Io { path: "/data", detail: "probe" } }
+    fn read_own(path: str) -> Vec<u8> fails { AppError } { fail AppError.Io { path: path.clone(), detail: "probe" } }
+    fn publish_new(staged: str, _dst: str) -> str fails { AppError } { fail AppError.Io { path: staged.clone(), detail: "probe" } }
 }
 
 test "the undo record exists before the file changes, and goes away if the change fails" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, DbLive("/data/marrow.db"), FsWriteProbe } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, DbLive("/data/marrow.db"), FsReadLive("/Users/me"), FsWriteProbe } {
         let id = queued("Note", Action.SaveDraft)?
         let got: Result<FileOp, AppError> = try approve(id, "/d")
-        assert got.err() == .Some(AppError.Io { path: "/d/1-note.md", detail: "undo records: 1" })
+        assert got.err() == .Some(AppError.Io { path: "/d/1-note.md.part-1", detail: "undo records: 1" })
         assert Db.undo_entries(id)?.is_empty()
         assert Db.get_item(id)?.status == Status.Pending
+    }
+}
+
+test "an approval interrupted after its intent is finished by the next approve" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { DbLive("/data/marrow.db"), FsReadLive("/Users/me"), FsWriteLive("/Users/me", "/data") } {
+            let id = queued("Note", Action.SaveDraft)?
+            // The crash window: the intent is durable, the effect never ran.
+            let text = "# Note\n\nBody\n"
+            let dst = FileOp { op_type: "save_draft", src_path: "", dst_path: "/data/drafts/1-note.md" }
+            let _ = Db.begin_approval(id, dst, .Approved, 0, std.enc.hex_32(std.hash.blake3(std.bytes.of_str(text))), text.len().to_i64())?
+            assert std.sys.Fs.exists(dst.dst_path)? == false
+            let op = approve(id, "/data/drafts")?
+            assert op == dst
+            assert std.sys.Fs.read_text(dst.dst_path)? == text
+            assert (Db.journal_open(id)?) is .None
+            // A further approve does not write again; the work is done and settled.
+            let again: Result<FileOp, AppError> = try approve(id, "/data/drafts")
+            assert again.err() == .Some(AppError.NotPending { id, status: Status.Approved })
+        }
+    }
+}
+
+test "an approval interrupted after its effect is recognized, never written twice" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { DbLive("/data/marrow.db"), FsReadLive("/Users/me"), FsWriteLive("/Users/me", "/data") } {
+            let id = queued("Note", Action.SaveDraft)?
+            std.sys.Fs.make_dir_all("/data/drafts")?
+            let text = "# Note\n\nBody\n"
+            let dst = FileOp { op_type: "save_draft", src_path: "", dst_path: "/data/drafts/1-note.md" }
+            std.sys.write_text(dst.dst_path, text)?
+            let _ = Db.begin_approval(id, dst, .Approved, 0, std.enc.hex_32(std.hash.blake3(std.bytes.of_str(text))), text.len().to_i64())?
+            let op = approve(id, "/data/drafts")?
+            assert op == dst
+            assert std.sys.Fs.read_text(dst.dst_path)? == text
+            assert (Db.journal_open(id)?) is .None
+            assert Db.get_item(id)?.status == Status.Approved
+        }
+    }
+}
+
+test "a resume whose entry is being applied by another worker reports NotPending" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { DbLive("/data/marrow.db"), FsReadLive("/Users/me"), FsWriteLive("/Users/me", "/data") } {
+            let id = queued("Note", Action.SaveDraft)?
+            let text = "# Note\n\nBody\n"
+            let dst = FileOp { op_type: "save_draft", src_path: "", dst_path: "/data/drafts/1-note.md" }
+            let made = Db.begin_approval(id, dst, .Approved, 0, std.enc.hex_32(std.hash.blake3(std.bytes.of_str(text))), text.len().to_i64())?
+            Db.journal_mark(made.id, .Applying, .None)?
+            let got: Result<FileOp, AppError> = try approve(id, "/data/drafts")
+            assert got.err() == .Some(AppError.NotPending { id, status: Status.Approved })
+            // The active worker owns the effect; the late caller writes nothing.
+            assert std.sys.Fs.exists(dst.dst_path)? == false
+            let still = Db.journal_open(id)?
+            assert still is .Some(_)
+        }
+    }
+}
+
+test "a resume whose entry was settled concurrently reports NotPending, not a broken row" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { DbLive("/data/marrow.db"), FsReadLive("/Users/me"), FsWriteLive("/Users/me", "/data") } {
+            let id = queued("Note", Action.SaveDraft)?
+            let text = "# Note\n\nBody\n"
+            let dst = FileOp { op_type: "save_draft", src_path: "", dst_path: "/data/drafts/1-note.md" }
+            let made = Db.begin_approval(id, dst, .Approved, 0, std.enc.hex_32(std.hash.blake3(std.bytes.of_str(text))), text.len().to_i64())?
+            // The effect lands exactly as approved (another worker's verified publish).
+            std.sys.Fs.make_dir_all("/data/drafts")?
+            std.sys.write_text(dst.dst_path, text)?
+            Db.journal_mark(made.id, .Applying, .None)?
+            Db.journal_mark(made.id, .Applied, .None)?
+            let got: Result<FileOp, AppError> = try approve(id, "/data/drafts")
+            assert got.err() == .Some(AppError.NotPending { id, status: Status.Approved })
+            assert std.sys.Fs.read_text(dst.dst_path)? == text
+        }
+    }
+}
+
+test "a destination held by something else stays untouched, pending and without an undo record" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { DbLive("/data/marrow.db"), FsReadLive("/Users/me"), FsWriteLive("/Users/me", "/data") } {
+            let id = queued("Note", Action.SaveDraft)?
+            std.sys.Fs.make_dir_all("/data/drafts")?
+            std.sys.write_text("/data/drafts/1-note.md", "someone else's")?
+            let got: Result<FileOp, AppError> = try approve(id, "/data/drafts")
+            assert got.err() is .Some(AppError.AlreadyExists { .. })
+            assert std.sys.Fs.read_text("/data/drafts/1-note.md")? == "someone else's"
+            assert Db.get_item(id)?.status == Status.Pending
+            assert Db.undo_entries(id)?.is_empty()
+        }
     }
 }
 

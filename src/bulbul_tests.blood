@@ -1,11 +1,12 @@
 /// Bulbul over a stubbed `http.Client`, how a draft is cut up for it, and the player.
 namespace marrow
 
-/// The shape of a real reply, with the smallest WAV header that is accepted.
-priv const SPEECH_OK: str = r#"{"request_id":"r","audios":["UklGRgQAAABXQVZF"]}"#
+/// The shape of a real reply, carrying a whole one-sample WAV: a fmt chunk (PCM, mono, 16 kHz,
+/// 16-bit) and a data chunk of one byte, whose declared sizes fit the bytes.
+priv const SPEECH_OK: str = r#"{"request_id":"r","audios":["UklGRiUAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQEAAAAA"]}"#
 
 priv fn speak_with(lang: str, status: u16, reply: str) -> (Result<Vec<u8>, AppError>, Vec<http.ClientRequest>) {
-    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), ConsentOn, LooseBudget } {
         http.ClientStubCtrl.on_post("/text-to-speech", status, reply)
         let got: Result<Vec<u8>, AppError> = try run_speech("test-key", "नमस्ते", lang)
         (move got, http.ClientStubCtrl.requests())
@@ -16,7 +17,7 @@ test "every language of the workspace has a voice, and is asked for by its own c
     let voices: Vec<str> = []
     for language in LANGUAGES {
         let (got, sent) = speak_with(language.code, 200, SPEECH_OK)
-        assert got == .Ok(b"RIFF\x04\x00\x00\x00WAVE".to_vec())
+        assert got == .Ok(b"RIFF\x25\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x01\x00\x00\x00\x00".to_vec())
         assert sent.len() == 1 && sent[0].headers.get("api-subscription-key") == .Some("test-key")
         let body = speech_request("नमस्ते", language.code)?
         assert sent[0].body == http.ClientBody.Json { data: body.clone() }
@@ -43,6 +44,12 @@ test "a refusal or a reply that isn't sound is an error, never noise" {
     for reply in ["<html>", r#"{"audios":[]}"#, r#"{"audios":["%%%"]}"#, r#"{"audios":["bm90IGF1ZGlv"]}"#, r#"{"audios":[""]}"#] {
         let (bad, _) = speak_with("hi-IN", 200, reply)
         assert bad.err() is .Some(AppError.BadReply { .. })
+    }
+    // The audited twelve bytes: magic words with nothing behind them, and a data chunk that
+    // claims more than the bytes hold.
+    for reply in [r#"{"audios":["UklGRgQAAABXQVZF"]}"#, r#"{"audios":["UklGRiUAAABXQVZFZm10IAQAAAABAAEAgD4AAAB9AAACAAEAZGF0YQEAAAEA"]}"#] {
+        let (short, _) = speak_with("hi-IN", 200, reply)
+        assert short.err() is .Some(AppError.BadReply { .. })
     }
 }
 

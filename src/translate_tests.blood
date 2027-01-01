@@ -57,7 +57,7 @@ test "the script says what a draft is written in" {
 
 test "approving writes the language on screen, and switching back needs no new translation" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } {
             let id = queued("Pay rent", Action.SaveDraft)?
             assert !Db.choose_language(id, .Some("hi-IN"))?
             Db.save_translation(id, Translation { lang: "hi-IN", title: "किराया दें", body: "नमस्ते" })?

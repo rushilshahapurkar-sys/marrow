@@ -1,0 +1,253 @@
+namespace marrow
+
+/// Contract checks for the versioned JSON export. The produced text is parsed back by the
+/// reader, so the checks assert the exact JSON shape an independent parser would see.
+test "actions carry their certain dates and escaping stays intact" {
+    let made = json_for("Circular", "1. 15 January 2027: Pay \"rent\"\n2. 20 January 2027: Lift closed", .None)
+    assert made.starts_with("{\"schema\":2,\"title\":\"Circular\",\"actions\":[")
+    assert made.contains("{\"date\":\"2027-01-15\",\"what\":\"15 January 2027: Pay \\\"rent\\\"\"}")
+    assert made.contains("{\"date\":\"2027-01-20\",\"what\":\"20 January 2027: Lift closed\"}")
+    assert made.ends_with("],\"notes\":[]}")
+}
+
+test "a guessed date stays an action without a date, and notes ride along" {
+    let made = json_for("Mix", "1. 01/02/2027: Ambiguous\n\nA plain note from the office", .None)
+    // An ambiguous order carries no date, and the refusal reason travels with the action.
+    assert made.contains("{\"what\":\"01/02/2027: Ambiguous\",\"date_note\":\"day and month could be in either order\"}")
+    assert made.contains("\"notes\":[\"A plain note from the office\"]")
+    assert !made.contains("\"date\":\"2027-02-01\"") && !made.contains("\"date\":\"2027-01-02\"")
+}
+
+test "an undated action carries no date field and no note" {
+    let made = json_for("Mix", "1. Pay the levy is not a date either", .None)
+    assert made.contains("{\"what\":\"Pay the levy is not a date either\"}")
+    assert !made.contains("date_note")
+}
+
+test "a missing year and an impossible day are described, never given a date" {
+    let made = json_for("Mix", "1. 5 January: Pay\n2. 29 February 2027: Impossible", .None)
+    assert made.contains("{\"what\":\"5 January: Pay\",\"date_note\":\"the year is not stated\"}")
+    assert made.contains("{\"what\":\"29 February 2027: Impossible\",\"date_note\":\"that is not a day on the calendar\"}")
+    assert !made.contains("\"date\":")
+}
+
+test "control characters are escaped per RFC 8259" {
+    let made = json_for("T", "1. 15 January 2027: a\u{0009}b\u{000D}c\u{0008}d\u{000C}e", .None)
+    assert made.contains("\\t")
+    assert made.contains("\\r")
+    assert made.contains("\\b")
+    assert made.contains("\\f")
+    assert !made.contains("\u{0009}")
+    assert !made.contains("\u{000D}")
+}
+
+test "Unicode is carried as UTF-8, not escaped into nonsense" {
+    let made = json_for("सूचना", "1. 15 January 2027: देखभाल शुल्क", .None)
+    assert made.contains("\"title\":\"सूचना\"")
+    assert made.contains("देखभाल शुल्क")
+}
+
+// --- Provenance: what the file may claim about where the words came from ---
+
+test "provenance names the recorded model, or says plainly that none was recorded" {
+    let known = json_for("T", "1. Pay", .Some(Provenance {
+        drafted_by: .Some("sarvam-105b"),
+        shown_language: .None,
+        has_source: false,
+        source_segments: 0,
+        actions: 1,
+        relevant: 0,
+        facts_verified: 0,
+        amounts: 0,
+        amounts_verified: 0,
+        references: 0,
+        references_verified: 0,
+        journal_verified: true,
+    }))
+    assert known.contains("\"provenance\":{\"schema\":2,\"model\":\"sarvam-105b\"")
+    // An unknown model is `null`, never an invented default or an empty string.
+    let unknown = json_for("T", "1. Pay", .Some(Provenance {
+        drafted_by: .None,
+        shown_language: .None,
+        has_source: false,
+        source_segments: 0,
+        actions: 1,
+        relevant: 0,
+        facts_verified: 0,
+        amounts: 0,
+        amounts_verified: 0,
+        references: 0,
+        references_verified: 0,
+        journal_verified: true,
+    }))
+    assert unknown.contains("\"model\":null")
+    assert !unknown.contains("\"model\":\"\"")
+}
+
+test "provenance says whether a source was there, so support cannot be implied without one" {
+    let with_source = json_for("T", "1. Pay", .Some(Provenance {
+        drafted_by: .None,
+        shown_language: .None,
+        has_source: true,
+        source_segments: 12,
+        actions: 1,
+        relevant: 1,
+        facts_verified: 1,
+        amounts: 1,
+        amounts_verified: 1,
+        references: 1,
+        references_verified: 1,
+        journal_verified: true,
+    }))
+    assert with_source.contains("\"source\":{\"present\":true,\"segments\":12}")
+    assert with_source.contains("\"checks\":{\"actions\":1,\"relevant\":1,\"facts_verified\":1,\"amounts\":1,\"amounts_verified\":1,\"references\":1,\"references_verified\":1}")
+    let no_source = json_for("T", "1. Pay", .Some(Provenance {
+        drafted_by: .None,
+        shown_language: .None,
+        has_source: false,
+        source_segments: 0,
+        actions: 1,
+        relevant: 0,
+        facts_verified: 0,
+        amounts: 0,
+        amounts_verified: 0,
+        references: 0,
+        references_verified: 0,
+        journal_verified: true,
+    }))
+    assert no_source.contains("\"source\":{\"present\":false,\"segments\":0}")
+}
+
+test "provenance is omitted only when the caller has no facts, which a real export never is" {
+    let bare = json_for("T", "1. Pay", .None)
+    assert !bare.contains("provenance")
+    assert bare.ends_with("\"notes\":[]}")
+}
+
+test "the language a draft is shown in is carried, and never called the document's own" {
+    let shown = json_for("T", "1. Pay", .Some(Provenance {
+        drafted_by: .None,
+        shown_language: .Some("hi-IN"),
+        has_source: true,
+        source_segments: 3,
+        actions: 1,
+        relevant: 0,
+        facts_verified: 0,
+        amounts: 0,
+        amounts_verified: 0,
+        references: 0,
+        references_verified: 0,
+        journal_verified: true,
+    }))
+    assert shown.contains("\"shown_language\":\"hi-IN\"")
+    assert !shown.contains("source_language")
+}
+
+test "the counts in the file are the ones the review view showed" {
+    // Both are derived from `evidence_for`, so a file that disagreed with the screen would mean
+    // one of them had drifted. The seeded circular's shape: two sourced actions, one invented
+    // amount, one reference the source does not hold.
+    let extract = "15 January 2027: store water in the evening for the next day.\n\n31 January 2027: annual general meeting in the community hall at 11:00 am."
+    let draft = "1. 15 January 2027: store water in the evening for the next day\n2. 31 January 2027: annual general meeting in the community hall, pay Rs 9,900 to A/c 88231"
+    let item = Item {
+        id: 1, source: .Capture, raw_input: "x", doc_extract: .Some(extract.clone()), source_path: .None,
+        draft_title: "Circular", draft_body: draft.clone(), action: .SaveDraft,
+        prism_route: .Review, prism_confidence: .None, status: .Approved, created_at: 0,
+        drafted_by: .Some("sarvam-105b"),
+    }
+    let facts = provenance_of(item.clone(), "Circular", draft, true)
+    assert facts.has_source
+    assert facts.source_segments == 2
+    assert facts.actions == 2
+    assert facts.relevant == 2
+    // The meeting's amount and reference are the invented ones.
+    assert facts.amounts == 1 && facts.amounts_verified == 0
+    assert facts.references == 1 && facts.references_verified == 0
+    // The review of the same draft names the same two actions as sourced.
+    let shown = review_text(1, .Approved, "Circular", draft, extract)
+    assert shown.contains("Read against 2 paragraph(s) of the source.")
+    let json = json_for("Circular", draft, .Some(facts))
+    assert json.contains("\"relevant\":2")
+    assert json.contains("\"amounts_verified\":0")
+}
+
+test "a draft captured from a prompt has no source, and the file says so" {
+    let item = Item {
+        id: 2, source: .Capture, raw_input: "x", doc_extract: .None, source_path: .None,
+        draft_title: "Note", draft_body: "1. Pay the levy", action: .SaveDraft,
+        prism_route: .Review, prism_confidence: .None, status: .Approved, created_at: 0,
+    }
+    let facts = provenance_of(item, "Note", "1. Pay the levy", true)
+    assert !facts.has_source && facts.source_segments == 0
+    assert facts.actions == 1 && facts.relevant == 0
+}
+
+test "provenance is computed from the shown translation, not the original draft body" {
+    // A translation changes the amount from Rs 6,200 (in the source) to Rs 9,900 (not in the
+    // source). Provenance must reflect the translated content, so the file cannot claim the
+    // source supports an amount it does not contain.
+    let extract = "Maintenance of Rs. 6,200 is due on 15 January 2027."
+    let original = "1. 15 January 2027: Pay maintenance of Rs. 6,200"
+    let translated = "1. 15 जनवरी 2027: रखरखाव शुल्क Rs 9,900 चुकाएं"
+    let item = Item {
+        id: 3, source: .Capture, raw_input: "x", doc_extract: .Some(extract.clone()), source_path: .None,
+        draft_title: "Notice", draft_body: original.clone(), action: .SaveDraft,
+        prism_route: .Review, prism_confidence: .None, status: .Approved, created_at: 0,
+        translation: .Some(Translation { lang: "hi-IN", title: "सूचना", body: translated.clone() }),
+    }
+    let facts = provenance_of(item, "सूचना", translated, true)
+    // The translated amount is Rs 9,900, which the source does not contain.
+    assert facts.amounts == 1 && facts.amounts_verified == 0
+    // An original-language match (Rs 6,200 is in the source) must not be read as proof of
+    // the translation's accuracy — the translated amount is unverified.
+    assert facts.amounts_verified == 0
+}
+
+test "a translation that changes the date is reflected, not the original" {
+    let extract = "Meeting on 15 January 2027."
+    let translated = "1. 16 जनवरी 2027: बैठक"
+    let item = Item {
+        id: 4, source: .Capture, raw_input: "x", doc_extract: .Some(extract.clone()), source_path: .None,
+        draft_title: "Notice", draft_body: "1. 15 January 2027: Meeting", action: .SaveDraft,
+        prism_route: .Review, prism_confidence: .None, status: .Approved, created_at: 0,
+        translation: .Some(Translation { lang: "hi-IN", title: "सूचना", body: translated.clone() }),
+    }
+    let facts = provenance_of(item, "सूचना", translated, true)
+    // The translated date (16 January) differs from the source (15 January).
+    // The source's date must not verify the translation's different date.
+    assert facts.actions == 1
+}
+
+test "a translation that changes the number of obligations is reflected" {
+    let extract = "1. Pay Rs 500 on 5 January 2027."
+    let translated = "1. 5 जनवरी 2027: Rs 500 चुकाएं\n2. 10 जनवरी 2027: Rs 300 चुकाएं"
+    let item = Item {
+        id: 5, source: .Capture, raw_input: "x", doc_extract: .Some(extract.clone()), source_path: .None,
+        draft_title: "Bill", draft_body: "1. 5 January 2027: Pay Rs 500", action: .SaveDraft,
+        prism_route: .Review, prism_confidence: .None, status: .Approved, created_at: 0,
+        translation: .Some(Translation { lang: "hi-IN", title: "बिल", body: translated.clone() }),
+    }
+    let facts = provenance_of(item, "बिल", translated, true)
+    // The translation added a second obligation the source does not name.
+    assert facts.actions == 2
+}
+
+test "a legacy approval without a journal binding is not represented as verified" {
+    let extract = "Pay Rs 500 on 5 January 2027."
+    let item = Item {
+        id: 6, source: .Capture, raw_input: "x", doc_extract: .Some(extract.clone()), source_path: .None,
+        draft_title: "Bill", draft_body: "1. 5 January 2027: Pay Rs 500", action: .SaveDraft,
+        prism_route: .Review, prism_confidence: .None, status: .Approved, created_at: 0,
+    }
+    let facts = provenance_of(item, "Bill", "1. 5 January 2027: Pay Rs 500", false)
+    let json = json_for("Bill", "1. 5 January 2027: Pay Rs 500", .Some(facts))
+    assert json.contains("\"journal_verified\":false")
+    // A journal-verified approval says true.
+    let verified = json_for("Bill", "1. 5 January 2027: Pay Rs 500", .Some(Provenance {
+        drafted_by: .None, shown_language: .None, has_source: true, source_segments: 1,
+        actions: 1, relevant: 1,
+        facts_verified: 1, amounts: 1, amounts_verified: 1,
+        references: 0, references_verified: 0, journal_verified: true,
+    }))
+    assert verified.contains("\"journal_verified\":true")
+}

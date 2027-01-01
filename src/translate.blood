@@ -39,7 +39,7 @@ pub shareable service Translate {
     fn translate(text: str, from_code: str, to_code: str) -> str fails { AppError };
 }
 
-pub layer TranslateLive(key: str): Translate needs { http.Client } {
+pub layer TranslateLive(key: str): Translate needs { http.Client, Consent, Budget } {
     fn translate(text: str, from_code: str, to_code: str) -> str fails { AppError } {
         decode_translation(send_for_text(json_post(key, TRANSLATE_URL, translate_request(text, from_code, to_code))?)?)?
     }

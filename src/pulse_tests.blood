@@ -57,12 +57,12 @@ test "a sure chore is sorted, logged and undone, and stays put after that" {
 test "undo moves nothing when the move never happened or something stands in the way" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all(DIR)?
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } {
             std.sys.write_text("$DIR/a.zip", "a")?
             let op = FileOp { op_type: MOVE_OP, src_path: "$DIR/a.zip", dst_path: "$DIR/Archives/a.zip" }
             let id = queued("Sort", .MoveFile { src: op.src_path.clone(), dst: op.dst_path.clone() })?
             // As after a crash between the log and the move.
-            let _ = Db.begin_approval(id, op, .Approved)?
+            let _ = Db.begin_approval(id, op, .Approved, 0, "hash", 0)?
             let gone: Result<FileOp, AppError> = try undo(id)
             assert gone.err() == .Some(AppError.Missing { path: op.dst_path.clone() })
             // Moved after all, and a new file took the old name.
@@ -89,7 +89,7 @@ test "the executor refuses an unasked move that Prism wasn't sure of or that lea
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all(DIR)?
         std.sys.write_text("$DIR/a.zip", "a")?
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } {
             let good = NewItem {
                 source: .Pulse, raw_input: "x", doc_extract: .None, source_path: .Some("$DIR/a.zip"), draft_title: "x", draft_body: "x"
                 action: .MoveFile { src: "$DIR/a.zip", dst: "$DIR/Archives/a.zip" }, prism_route: .Auto, prism_confidence: .Some(0.95)

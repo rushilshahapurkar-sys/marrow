@@ -54,7 +54,13 @@ pub struct Item {
     pub translation: Option<Translation> = Option.None,
     /// The model that wrote the words, as the window names it. `None` when none did, or it wasn't kept.
     pub drafted_by: Option<str> = Option.None,
+    /// Bumped every time a pending draft's words or language change, so an approval is bound to
+    /// the revision its reader saw.
+    pub revision: i64 = 0,
 }
+
+/// The store's file name, next to its SQLite sidecars.
+pub const DB_FILE: str = "marrow.db"
 
 pub const MOVE_OP: str = "move_file"
 /// Logged when a move is undone, with the paths the other way round.
@@ -63,6 +69,29 @@ pub const UNDO_OP: str = "undo_move"
 /// One file change. `src_path` is empty when the change created `dst_path`.
 @derive(std.Eq, std.Show)
 pub struct FileOp { pub op_type: str, pub src_path: str, pub dst_path: str }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum JournalState { Intent, Applying, Applied, Failed }
+
+/// One durable approval: what was to change, for which revision of the item, and how far it got.
+/// The row is written in the same transaction that marks the item approved, before any effect.
+@derive(std.Eq, std.Show)
+pub struct JournalEntry {
+    pub id: i64,
+    pub item_id: i64,
+    pub undo_id: i64,
+    pub op: FileOp,
+    /// What the effect must produce to count as done: the hash of the bytes to write, or the
+    /// identity (size and modified time) of the file to move.
+    pub content_hash: str,
+    /// The bytes the effect must produce, or the size of the file to move.
+    pub content_size: i64,
+    pub revision: i64,
+    pub state: JournalState,
+    pub error: Option<str>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
 
 @derive(std.Eq, std.Show)
 pub struct UndoEntry { pub id: i64, pub item_id: i64, pub op: FileOp, pub executed_at: i64 }
@@ -85,11 +114,38 @@ pub shareable service Db {
     /// Everything approved or skipped, latest decision first.
     fn list_activity() -> Vec<Activity> fails { AppError };
     fn skip_item(id: i64) fails { AppError };
-    /// Atomically marks a pending item as `done`, which is `Approved` or `AutoDone`, and logs how to undo `op`; returns the log id.
-    /// Runs before the file change, so a crash can never leave a change without its undo record.
-    fn begin_approval(id: i64, op: FileOp, done: Status) -> i64 fails { AppError };
-    /// Takes back `begin_approval` after the file change failed.
+    /// Deletes one item and every record the store keeps about it: the queue row, its translation,
+    /// its undo record and its journal history. Files an approval already wrote are untouched.
+    /// Answers `NotFound` when there is nothing to forget.
+    fn forget_item(id: i64) fails { AppError };
+    /// Atomically erases every queue record: items, translations, undo log and journal, in one
+    /// transaction, so an interrupted erase leaves the store exactly as it was. The database file
+    /// itself is kept — the schema stays and the store opens empty — so no connection, WAL or shared
+    /// memory file is unlinked under a running reader. Refuses without deleting anything when an
+    /// approval is still open (its journal intent is the only record that can reconcile the external
+    /// effect) or when the journal can't be read, because unreadable recovery state is not proof
+    /// that there is nothing to recover. Returns how many items were erased.
+    fn forget_all() -> i64 fails { AppError };
+    /// Atomically marks a pending item as `done`, which is `Approved` or `AutoDone`, and logs how
+    /// to undo `op`; returns the journal entry, whose state starts at `Intent`. Runs before the
+    /// file change, so a crash can never leave a change without its undo record or its intent.
+    /// `revision` must be the one the approver saw; a stale one is refused.
+    fn begin_approval(id: i64, op: FileOp, done: Status, revision: i64, content_hash: str, content_size: i64) -> JournalEntry fails { AppError };
+    /// Takes back `begin_approval` after the file change failed: the journal row and the undo
+    /// record go, and the item is pending again.
     fn cancel_approval(id: i64, undo_id: i64) fails { AppError };
+    /// The item's approval still in progress, if any.
+    fn journal_open(item_id: i64) -> Option<JournalEntry> fails { AppError };
+    /// Every settled move for the item, oldest first, each carrying the identity it was approved with.
+    fn journal_moves(item_id: i64) -> Vec<JournalEntry> fails { AppError };
+    /// The item's most recent `save_draft` journal entry in any state, which binds the exact bytes
+    /// its approval stands for. `None` for a store made before the journal existed, or for an item
+    /// that was never approved as a draft.
+    fn journal_draft(item_id: i64) -> Option<JournalEntry> fails { AppError };
+    /// Every approval still in progress, oldest first, for startup reconciliation.
+    fn journal_open_all() -> Vec<JournalEntry> fails { AppError };
+    /// Moves an open journal entry to `state`, with `error` when it is `Failed`.
+    fn journal_mark(journal_id: i64, state: JournalState, error: Option<str>) fails { AppError };
     fn undo_entries(item_id: i64) -> Vec<UndoEntry> fails { AppError };
     /// Logs that `op` is about to put a file back; returns the log id. The item stays undoable until
     /// `finish_undo`, so a crash in between can be retried.
@@ -133,6 +189,22 @@ CREATE TABLE IF NOT EXISTS undo_log (
   dst_path TEXT NOT NULL,
   executed_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS journal (
+  id INTEGER PRIMARY KEY,
+  item_id INTEGER NOT NULL REFERENCES items(id),
+  undo_id INTEGER NOT NULL,
+  op_type TEXT NOT NULL CHECK (op_type IN ('save_draft','move_file')),
+  src_path TEXT NOT NULL,
+  dst_path TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  content_size INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('intent','applying','applied','failed')),
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS journal_open_per_item ON journal(item_id) WHERE state IN ('intent','applying');
 CREATE TABLE IF NOT EXISTS translations (
   item_id INTEGER NOT NULL REFERENCES items(id),
   code TEXT NOT NULL,
@@ -143,10 +215,13 @@ CREATE TABLE IF NOT EXISTS translations (
 """
 
 /// Where `decided_at` stands when it is asked for after `ITEM_COLUMNS`.
-priv const DECIDED_AT: u64 = 17
-priv const ITEM_COLUMNS: str = "id, source, raw_input, doc_extract, draft_title, draft_body, action_type, action_payload, prism_route, prism_confidence, status, created_at, source_path, code, title, body, drafted_by"
+priv const DECIDED_AT: u64 = 18
+priv const ITEM_COLUMNS: str = "id, source, raw_input, doc_extract, draft_title, draft_body, action_type, action_payload, prism_route, prism_confidence, status, created_at, source_path, code, title, body, drafted_by, revision"
+
 /// Each item with the translation it is shown in, if any.
 priv const ITEM_ROWS: str = "items LEFT JOIN translations ON item_id = id AND code = draft_lang"
+
+priv const JOURNAL_COLUMNS: str = "id, item_id, undo_id, op_type, src_path, dst_path, content_hash, content_size, revision, state, error, created_at, updated_at"
 
 /// Another process or the window's worker holds the lock for milliseconds. Failing at once would
 /// throw away a finished draft.
@@ -165,8 +240,15 @@ pub layer DbLive(path: str): Db needs { std.sys.Fs, std.sys.Clock } {
     fn list_items() -> Vec<Item> fails { AppError } { list_items_at(path)? }
     fn list_activity() -> Vec<Activity> fails { AppError } { list_activity_at(path)? }
     fn skip_item(id: i64) fails { AppError } { skip_item_at(path, id)? }
-    fn begin_approval(id: i64, op: FileOp, done: Status) -> i64 fails { AppError } { begin_approval_at(path, id, op, done)? }
+    fn forget_item(id: i64) fails { AppError } { forget_item_at(path, id)? }
+    fn forget_all() -> i64 fails { AppError } { forget_all_at(path)? }
+    fn begin_approval(id: i64, op: FileOp, done: Status, revision: i64, content_hash: str, content_size: i64) -> JournalEntry fails { AppError } { begin_approval_at(path, id, op, done, revision, content_hash, content_size)? }
     fn cancel_approval(id: i64, undo_id: i64) fails { AppError } { cancel_approval_at(path, id, undo_id)? }
+    fn journal_open(item_id: i64) -> Option<JournalEntry> fails { AppError } { journal_open_at(path, item_id)? }
+    fn journal_moves(item_id: i64) -> Vec<JournalEntry> fails { AppError } { journal_moves_at(path, item_id)? }
+    fn journal_draft(item_id: i64) -> Option<JournalEntry> fails { AppError } { journal_draft_at(path, item_id)? }
+    fn journal_open_all() -> Vec<JournalEntry> fails { AppError } { journal_open_all_at(path)? }
+    fn journal_mark(journal_id: i64, state: JournalState, error: Option<str>) fails { AppError } { journal_mark_at(path, journal_id, state, error)? }
     fn undo_entries(item_id: i64) -> Vec<UndoEntry> fails { AppError } { undo_entries_at(path, item_id)? }
     fn begin_undo(id: i64, op: FileOp) -> i64 fails { AppError } { begin_undo_at(path, id, op)? }
     fn cancel_undo(undo_id: i64) fails { AppError } {
@@ -204,7 +286,7 @@ priv fn connect(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsql
     db.set_busy_timeout(std.time.seconds(LOCK_WAIT_SECONDS))
     let _ = db.exec(SCHEMA)?
     // Stores made before these columns existed get them on first open.
-    for column in ["source_path TEXT", "decided_at INTEGER", "draft_lang TEXT", "drafted_by TEXT"] {
+    for column in ["source_path TEXT", "decided_at INTEGER", "draft_lang TEXT", "drafted_by TEXT", "revision INTEGER NOT NULL DEFAULT 0"] {
         if db.query("SELECT 1 FROM sqlite_master WHERE name = 'items' AND sql LIKE '%$column%'")?.is_empty() {
             let _ = db.exec("ALTER TABLE items ADD COLUMN $column")?
         }
@@ -308,9 +390,11 @@ priv fn change_at(path: str, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs 
     } catch { e => fail sql_error(e) }
 }
 
-/// Says why an update guarded by `status = 'pending'` matched no row.
+/// Says why an update guarded by status and revision matched no row: a settled item is
+/// `NotPending`, a pending one whose words changed since the caller read them is `Stale`.
 priv fn refuse_transition(path: str, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     let item = get_item_at(path, id)?
+    if item.status is .Pending { fail AppError.Stale { id } }
     fail AppError.NotPending { id, status: item.status }
 }
 
@@ -321,6 +405,58 @@ priv fn skip_item_at(path: str, id: i64) needs { std.sys.Fs, std.sys.Clock } fai
         db.exec_params("UPDATE items SET status = 'skipped', decided_at = ? WHERE id = ? AND status = 'pending'", [.Int(unix_seconds()), .Int(id)])?
     } catch { e => fail sql_error(e) }
     if changed == 0 { refuse_transition(path, id)? }
+}
+
+/// Deletes one item and everything the store keeps about it, in one transaction so an interrupted
+/// forget cannot leave half the records behind. Approved, pending, skipped and undone rows all go.
+/// An item whose approval is still unresolved refuses: its journal intent is the only record that
+/// can reconcile the external effect, and destroying it could orphan a half-written change.
+priv fn forget_item_at(path: str, id: i64) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if journal_open_at(path, id)? is .Some(_) {
+        fail AppError.Stuck { id, detail: "an approval is unfinished; run marrow list to resolve it before forgetting" }
+    }
+    let gone = try {
+        let db = open_db(path)?
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate { mut tx =>
+            let _ = tx.exec_params("DELETE FROM journal WHERE item_id = ?", [.Int(id)])?
+            let _ = tx.exec_params("DELETE FROM undo_log WHERE item_id = ?", [.Int(id)])?
+            let _ = tx.exec_params("DELETE FROM translations WHERE item_id = ?", [.Int(id)])?
+            let _ = tx.exec_params("DELETE FROM items WHERE id = ?", [.Int(id)])?
+            tx.last_insert_rowid()
+        }?
+    } catch { e => fail sql_error(e) }
+    if gone == 0 { fail AppError.NotFound { id } }
+}
+
+/// Atomically erases every queue record, so an interrupted bulk erase cannot leave half the store
+/// behind. See `Db.forget_all`: an open approval or an unreadable journal refuses without deleting.
+priv fn forget_all_at(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    // The open-approval check runs inside the write transaction, so no approval can be started
+    // between the check and the deletes: a would-be approver waits on this write lock. The body
+    // returns `(blocked, first_open_item, erased)` so nothing inside it raises `AppError`, which
+    // lets one catch arm convert the only other error type.
+    let (blocked, first_open, erased): (bool, i64, i64) = try {
+        let db = open_db(path)?
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate { mut tx =>
+            let open = tx.query_params("SELECT item_id FROM journal WHERE state IN ('intent','applying') ORDER BY id LIMIT 1", [])?
+            if open.is_empty() {
+                let items = tx.exec_params("DELETE FROM items", [])?
+                let _ = tx.exec_params("DELETE FROM translations", [])?
+                let _ = tx.exec_params("DELETE FROM undo_log", [])?
+                let _ = tx.exec_params("DELETE FROM journal", [])?
+                (false, 0, items)
+            } else {
+                let first = match open.cell(0, 0) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+                (true, first, 0)
+            }
+        }?
+    } catch { e => fail sql_error(e) }
+    if blocked {
+        fail AppError.Stuck { id: first_open, detail: "an approval is unfinished; run marrow list to resolve it before forgetting everything" }
+    }
+    erased
 }
 
 priv fn undo_params(id: i64, op: FileOp) -> Vec<bsqlite.OwnedVal> needs { std.sys.Clock } {
@@ -347,7 +483,7 @@ priv fn save_translation_at(path: str, id: i64, t: Translation) needs { std.sys.
         let db = open_db(path)?
         defer bsqlite.Database.close(move db)
         db.transaction_immediate { mut tx =>
-            let changed = tx.exec_params("UPDATE items SET draft_lang = ? WHERE id = ? AND status = 'pending'", [.text(t.lang), .Int(id)])?
+            let changed = tx.exec_params("UPDATE items SET draft_lang = ?, revision = revision + 1 WHERE id = ? AND status = 'pending'", [.text(t.lang), .Int(id)])?
             if changed > 0 {
                 let _ = tx.exec_params("INSERT OR REPLACE INTO translations (item_id, code, title, body) VALUES (?,?,?,?)", [.Int(id), .text(t.lang), .text(t.title), .text(t.body)])?
             }
@@ -359,7 +495,7 @@ priv fn save_translation_at(path: str, id: i64, t: Translation) needs { std.sys.
 
 priv fn choose_language_at(path: str, id: i64, lang: Option<str>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
     if lang is .Some(code) && query_at(path, "SELECT 1 FROM translations WHERE item_id = ? AND code = ?", [.Int(id), .text(code)])?.is_empty() { return false }
-    if change_at(path, "UPDATE items SET draft_lang = ? WHERE id = ? AND status = 'pending'", [optional_text(lang), .Int(id)])? == 0 { refuse_transition(path, id)? }
+    if change_at(path, "UPDATE items SET draft_lang = ?, revision = revision + 1 WHERE id = ? AND status = 'pending'", [optional_text(lang), .Int(id)])? == 0 { refuse_transition(path, id)? }
     true
 }
 
@@ -369,7 +505,7 @@ priv fn save_refinement_at(path: str, id: i64, title: str, body: str, drafted_by
         let db = open_db(path)?
         defer bsqlite.Database.close(move db)
         db.transaction_immediate { mut tx =>
-            let changed = tx.exec_params("UPDATE items SET draft_title = ?, draft_body = ?, drafted_by = ?, draft_lang = ? WHERE id = ? AND status = 'pending' AND action_type = 'save_draft'", [.text(title), .text(body), .text(drafted_by), optional_text(lang), .Int(id)])?
+            let changed = tx.exec_params("UPDATE items SET draft_title = ?, draft_body = ?, drafted_by = ?, draft_lang = ?, revision = revision + 1 WHERE id = ? AND status = 'pending' AND action_type = 'save_draft'", [.text(title), .text(body), .text(drafted_by), optional_text(lang), .Int(id)])?
             if changed > 0 {
                 let _ = tx.exec_params("DELETE FROM translations WHERE item_id = ?", [.Int(id)])?
                 if translation is .Some(t) {
@@ -382,25 +518,28 @@ priv fn save_refinement_at(path: str, id: i64, title: str, body: str, drafted_by
     if changed == 0 { refuse_transition(path, id)? }
 }
 
-priv fn begin_approval_at(path: str, id: i64, op: FileOp, done: Status) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
-    let params = undo_params(id, op)
+priv fn begin_approval_at(path: str, id: i64, op: FileOp, done: Status, revision: i64, content_hash: str, content_size: i64) -> JournalEntry needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let params = undo_params(id, op.clone())
     let status = if done is .AutoDone { "auto_done" } else { "approved" }
-    let undo_id: Option<i64> = try {
+    let made: Option<JournalEntry> = try {
         let db = open_db(path)?
         defer bsqlite.Database.close(move db)
+        let now = unix_seconds()
         db.transaction_immediate { mut tx =>
-            let changed = tx.exec_params("UPDATE items SET status = ? WHERE id = ? AND status = 'pending'", [.text(status), .Int(id)])?
+            let changed = tx.exec_params("UPDATE items SET status = ?, decided_at = ? WHERE id = ? AND status = 'pending' AND revision = ?", [.text(status), .Int(now), .Int(id), .Int(revision)])?
             if changed == 0 {
                 .None
             } else {
                 let _ = tx.exec_params("$INSERT_UNDO VALUES (?,?,?,?,?)", params)?
-                .Some(tx.last_insert_rowid())
+                let undo_id = tx.last_insert_rowid()
+                let _ = tx.exec_params("INSERT INTO journal (item_id, undo_id, op_type, src_path, dst_path, content_hash, content_size, revision, state, error, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,'intent',NULL,?,?)", [.Int(id), .Int(undo_id), .text(op.op_type), .text(op.src_path), .text(op.dst_path), .text(content_hash), .Int(content_size), .Int(revision), .Int(now), .Int(now)])?
+                .Some(JournalEntry { id: tx.last_insert_rowid(), item_id: id, undo_id, op: op.clone(), content_hash: content_hash.clone(), content_size, revision, state: JournalState.Intent, error: .None, created_at: now, updated_at: now })
             }
         }?
     } catch { e => fail sql_error(e) }
-    if undo_id is .Some(n) { return n }
+    if made is .Some(entry) { return entry }
     refuse_transition(path, id)?
-    0
+    JournalEntry { id: 0, item_id: 0, undo_id: 0, op: FileOp { op_type: "", src_path: "", dst_path: "" }, content_hash: "", content_size: 0, revision: 0, state: .Failed, error: .None, created_at: 0, updated_at: 0 }
 }
 
 priv fn cancel_approval_at(path: str, id: i64, undo_id: i64) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
@@ -408,10 +547,81 @@ priv fn cancel_approval_at(path: str, id: i64, undo_id: i64) needs { std.sys.Fs,
         let db = open_db(path)?
         defer bsqlite.Database.close(move db)
         db.transaction_immediate { mut tx =>
+            let _ = tx.exec_params("DELETE FROM journal WHERE undo_id = ? AND state IN ('intent','applying')", [.Int(undo_id)])?
             let _ = tx.exec_params("DELETE FROM undo_log WHERE id = ? AND item_id = ?", [.Int(undo_id), .Int(id)])?
             let _ = tx.exec_params("UPDATE items SET status = 'pending' WHERE id = ? AND status IN ('approved','auto_done')", [.Int(id)])?
         }?
     } catch { e => fail sql_error(e) }
+}
+
+/// The item's one open journal entry, or `.None` when its approval is settled.
+priv fn journal_open_at(path: str, item_id: i64) -> Option<JournalEntry> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let rows = query_at(path, "SELECT $JOURNAL_COLUMNS FROM journal WHERE item_id = ? AND state IN ('intent','applying') ORDER BY id DESC", [.Int(item_id)])?
+    if rows.is_empty() { .None } else { .Some(decode_journal(rows, 0)?) }
+}
+
+/// Every settled move for the item, oldest first, each carrying the identity it was approved with.
+priv fn journal_moves_at(path: str, item_id: i64) -> Vec<JournalEntry> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let rows = query_at(path, "SELECT $JOURNAL_COLUMNS FROM journal WHERE item_id = ? AND op_type = 'move_file' AND state = 'applied' ORDER BY id", [.Int(item_id)])?
+    let out: Vec<JournalEntry> = []
+    for i in 0..rows.len() { out.push(decode_journal(rows, i)?) }
+    out
+}
+
+/// The item's most recent draft approval, in any state: it carries the hash of the exact bytes
+/// approving this item promised to write, which is what an export must reproduce.
+priv fn journal_draft_at(path: str, item_id: i64) -> Option<JournalEntry> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let rows = query_at(path, "SELECT $JOURNAL_COLUMNS FROM journal WHERE item_id = ? AND op_type = 'save_draft' ORDER BY id DESC LIMIT 1", [.Int(item_id)])?
+    if rows.is_empty() { .None } else { .Some(decode_journal(rows, 0)?) }
+}
+
+/// Every open journal entry, oldest first, for the startup reconciliation.
+priv fn journal_open_all_at(path: str) -> Vec<JournalEntry> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let rows = query_at(path, "SELECT $JOURNAL_COLUMNS FROM journal WHERE state IN ('intent','applying') ORDER BY id", [])?
+    let out: Vec<JournalEntry> = []
+    for i in 0..rows.len() { out.push(decode_journal(rows, i)?) }
+    out
+}
+
+/// Moves an open entry along. Only `intent` and `applying` rows move: a settled row is history.
+priv fn journal_mark_at(path: str, journal_id: i64, state: JournalState, error: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let changed = change_at(path, "UPDATE journal SET state = ?, error = ?, updated_at = ? WHERE id = ? AND state IN ('intent','applying')", [.text(state_text(state)), optional_text(error), .Int(unix_seconds()), .Int(journal_id)])?
+    if changed == 0 { fail AppError.BadRow { detail: "journal $journal_id is not open" } }
+}
+
+priv fn decode_journal(rows: bsqlite.RowSet, row: u64) -> JournalEntry fails { AppError } {
+    JournalEntry {
+        id: int_cell(rows, row, 0)?,
+        item_id: int_cell(rows, row, 1)?,
+        undo_id: int_cell(rows, row, 2)?,
+        op: FileOp { op_type: text_cell(rows, row, 3)?, src_path: text_cell(rows, row, 4)?, dst_path: text_cell(rows, row, 5)? },
+        content_hash: text_cell(rows, row, 6)?,
+        content_size: int_cell(rows, row, 7)?,
+        revision: int_cell(rows, row, 8)?,
+        state: parse_journal_state(text_cell(rows, row, 9)?)?,
+        error: optional_text_cell(rows, row, 10)?,
+        created_at: int_cell(rows, row, 11)?,
+        updated_at: int_cell(rows, row, 12)?,
+    }
+}
+
+priv fn state_text(state: JournalState) -> str {
+    match state {
+        .Intent => "intent"
+        .Applying => "applying"
+        .Applied => "applied"
+        .Failed => "failed"
+    }
+}
+
+priv fn parse_journal_state(text: str) -> JournalState fails { AppError } {
+    match text {
+        "intent" => JournalState.Intent
+        "applying" => JournalState.Applying
+        "applied" => JournalState.Applied
+        "failed" => JournalState.Failed
+        _ => fail AppError.BadRow { detail: "journal state $text" }
+    }
 }
 
 priv fn cell(rows: bsqlite.RowSet, row: u64, column: u64) -> view bsqlite.OwnedVal from { rows } fails { AppError } {
@@ -455,6 +665,7 @@ priv fn decode_item(rows: bsqlite.RowSet, row: u64) -> Item fails { AppError } {
             .None => .None
         },
         drafted_by: optional_text_cell(rows, row, 16)?,
+        revision: int_cell(rows, row, 17)?,
     }
 }
 

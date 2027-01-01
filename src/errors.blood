@@ -25,6 +25,8 @@ pub enum AppError {
     // Db
     NotFound { id: i64 },
     NotPending { id: i64, status: Status },
+    /// The item changed since it was read, so what the approver saw is not what is queued.
+    Stale { id: i64 },
     Sql { detail: str },
     /// A stored row doesn't decode into its type.
     BadRow { detail: str },
@@ -33,8 +35,15 @@ pub enum AppError {
     Stuck { id: i64, detail: str },
     /// The item didn't pass the gate for running without an approval.
     NotAutomatic { id: i64 },
+    /// A provider request was refused because no consent is on record; nothing was sent.
+    NoConsent { detail: str },
+    /// This run's provider allowance is spent; the request was not sent.
+    BudgetSpent { detail: str },
     /// Only a file move that went through can be undone.
     NotUndoable { id: i64 },
+    /// The file at the destination is no longer the one Marrow moved there, so undoing would move
+    /// someone else's file.
+    UndoConflict { id: i64 },
     /// The file was moved back, but the item still says it wasn't.
     UndoNotSaved { id: i64, detail: str },
     // Files
@@ -45,4 +54,9 @@ pub enum AppError {
     Io { path: str, detail: str },
     /// Printing to the terminal failed.
     Output { detail: str },
+    /// Only an approved draft can be exported; this item isn't one. Nothing is read off the device.
+    NotExportable { id: i64, detail: str },
+    /// The store can't prove it is safe to erase because its recovery state can't be read.
+    /// Nothing was deleted.
+    Unrecoverable { path: str, detail: str },
 }

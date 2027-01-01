@@ -1,0 +1,157 @@
+# Marrow trust corpus — invented documents with human-reviewed expected facts
+
+Every document here is made up. No real notice, bill, name, account or address is used. The point
+of the file is that the *expected* values were decided by a person reading the document, then
+recorded once, so the native and web implementations are checked against the same answer instead
+of each other's guess.
+
+## How it is read
+
+Blocks are separated by a line of `---`. Within a block:
+
+- `case: <id>` names it. The id is stable; tests cite it.
+- `expect: certain-dates <list>` — the civil dates (`YYYY-MM-DD`) the evaluator decided the text
+  states *certainly*. An empty list means the document states no certain date, which is a real
+  answer, not a gap.
+- `expect: ambiguous <list>` — numbers that look like dates but can be read two ways. They must
+  never become a certain date or a calendar event.
+- `expect: not-dates <list>` — number runs (identifiers, amounts, units) that must not be read as a
+  date at all.
+- `text:` begins the document. Everything up to the next `---` is its exact content, including
+  blank lines.
+
+## Why these cases
+
+They cover the failures that would actually hurt a reader: a leap day that is not a leap day, a
+month name that cannot hold the day written, a numeric date that means two different days
+depending on where the reader lives, an amount that looks like a year, an identifier with leading
+zeros, a document with no date at all, a date range that must not become two obligations, and
+mixed-script text where the words differ but the facts must not.
+
+---
+
+case: leap-day-common-year
+expect: certain-dates 2027-02-27
+expect: ambiguous
+expect: not-dates 2027
+text:
+OFFICE OF THE BLOCK COORDINATOR (sample)
+Maintenance round for the current year: 27 February 2027.
+Correction issued on 29 February 2027 by mistake; the office has withdrawn it.
+
+---
+
+case: leap-day-real
+expect: certain-dates 2028-02-29
+expect: ambiguous
+expect: not-dates
+text:
+SAMPLE SCHOOL NOTICE
+The annual sports day is on 29 February 2028. Gates open at 8:00 am.
+
+---
+
+case: month-day-impossible
+expect: certain-dates 2027-01-15
+expect: ambiguous
+expect: not-dates
+text:
+SAMPLE HOUSING NOTICE
+Dues are payable by 15 January 2027.
+A second line reads 31 April 2027, which is not a day on the calendar and is a typo in the sample.
+
+---
+
+case: numeric-order-ambiguous
+expect: certain-dates
+expect: ambiguous 01/02/2027 03/04/2027
+expect: not-dates
+text:
+SAMPLE BANK LETTER
+Your instalment is due on 01/02/2027 as printed.
+The branch stamp reads 03/04/2027.
+Neither line says which number is the day.
+
+---
+
+case: numeric-order-unambiguous
+expect: certain-dates 2027-02-13
+expect: ambiguous
+expect: not-dates
+text:
+SAMPLE COURIER SLIP
+Delivery attempted 13/02/2027 at 4:15 pm. Awaiting collection.
+
+---
+
+case: leading-zero-identifier
+expect: certain-dates 2027-01-14
+expect: ambiguous
+expect: not-dates 4471 0093 22
+text:
+SAMPLE WATER BOARD
+Consumer number 4471 0093 22.
+Amount payable Rs. 1,870 by 14 January 2027.
+Reference 0071 must be quoted exactly.
+
+---
+
+case: amount-that-looks-like-a-year
+expect: certain-dates 2027-03-05
+expect: ambiguous
+expect: not-dates 1,870 212
+text:
+SAMPLE ELECTRICITY BILL
+Units used 212. Amount payable Rs. 1,870.
+Payment due 5 March 2027.
+
+---
+
+case: no-date-at-all
+expect: certain-dates
+expect: ambiguous
+expect: not-dates
+text:
+SAMPLE THANK-YOU NOTE
+Thank you for letting us know about the leaking tap. We will send someone when we can.
+
+---
+
+case: date-range-is-one-notice
+expect: certain-dates 2027-01-20 2027-01-22
+expect: ambiguous
+expect: not-dates
+text:
+SAMPLE LIFT NOTICE
+The lift overhaul runs from 20 January 2027 to 22 January 2027. The lift will not run on those days.
+
+---
+
+case: mixed-script-same-facts
+expect: certain-dates 2027-01-15
+expect: ambiguous
+expect: not-dates
+text:
+सूचना / SAMPLE NOTICE
+देखभाल शुल्क १५ जानेवारी २०२७ रोजी देय आहे.
+Maintenance is due on 15 January 2027.
+
+---
+
+case: month-name-boundary
+expect: certain-dates 2027-12-31 2028-01-01
+expect: ambiguous
+expect: not-dates
+text:
+SAMPLE YEAR-END NOTICE
+The office closes on 31 December 2027 and reopens on 1 January 2028.
+
+---
+
+case: year-not-stated
+expect: certain-dates
+expect: ambiguous 5 January
+expect: not-dates
+text:
+SAMPLE UNDATED CIRCULAR
+The cleaning drive is on 5 January, as it is every year. The year is not printed.

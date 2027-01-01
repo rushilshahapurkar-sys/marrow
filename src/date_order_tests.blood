@@ -1,4 +1,4 @@
-/// Calendar order for dated lists, on the shapes 105B really writes.
+/// Reading dates out of a document's words, and saying how certain each reading is.
 namespace marrow
 
 test "dates are read as days, not as text, in the forms a document uses" {
@@ -14,34 +14,103 @@ test "dates are read as days, not as text, in the forms a document uses" {
     for undated in ["Rs. 2,000 in cash", "You may pay 20 now", "Monday", "", "दिनांक", "10 January"] { assert date_key(undated) == NO_DATE }
 }
 
-test "a dated list is sorted, numbers stay in order and undated items go last" {
-    let messy = "From the notice.\n\n1. 28 February 2027: b\n2. Label the bag\n3. 31 January 2027: a\n   - bring a pen\n4. 1 February 2027 to 12 March 2027: lift\n\n## Also note\n- 10 March 2027: y\n- 9 March 2027: x"
-    assert sort_dated_lists(messy) == "From the notice.\n\n1. 31 January 2027: a\n   - bring a pen\n2. 1 February 2027 to 12 March 2027: lift\n3. 28 February 2027: b\n4. Label the bag\n\n## Also note\n- 9 March 2027: x\n- 10 March 2027: y"
-    assert sort_dated_lists("- 9 May 2027\n\n- 2 May 2027\n") == "- 2 May 2027\n\n- 9 May 2027\n"
-    assert sort_dated_lists("- Cash\n- Fee\n- 9 May 2027: b\n- Desk\n- 2 May 2027: a") == "- 2 May 2027: a\n- 9 May 2027: b\n- Cash\n- Fee\n- Desk"
+test "a date the source states is certain, and reads as an ISO civil date" {
+    let r = read_date("28 February 2027: Pay")
+    assert read_is_certain(r) && r.key == 20270228
+    assert date_iso(r) == "2027-02-28"
+    // Month and day are zero-padded, so the string sorts as text.
+    assert date_iso(read_date("1 March 2027: x")) == "2027-03-01"
 }
 
-test "same-day items keep their order, and text that is not a dated list is unchanged" {
-    for same in [
-        "", "\n", "Dear Ma'am,\n\nI was away from 9 May 2027 to 2 May 2027.",
-        "1. Boil water\n2. Add tea\n3. Serve before 1 May 2027",
-        "- 5 May 2027: first\n- 5 May 2027: second",
-        "```\n- 9 May 2027\n- 2 May 2027\n```",
-    ] { assert sort_dated_lists(same) == same }
+test "unambiguous numeric dates are read, ambiguous ones are not" {
+    // DD/MM/YYYY when day > 12: 29/02/2028 is February 29 (leap year).
+    assert date_key("29/02/2028: One clear day") == 20280229
+    assert date_key("31/12/2027: Year end") == 20271231
+    assert date_key("15/01/2027: Pay") == 20270115
+    // MM/DD/YYYY when the second number > 12: 12/31/2027 is December 31.
+    assert date_key("12/31/2027: Year end") == 20271231
+    // Ambiguous: 01/02/2027 could be Jan 2 or Feb 1 — never inferred, and said so.
+    let ambiguous = read_date("01/02/2027: Ambiguous")
+    assert ambiguous.key == NO_DATE && ambiguous.stance is .AmbiguousOrder
+    assert read_date("05/06/2027: Ambiguous").stance is .AmbiguousOrder
+    // Impossible dates are rejected: February 30 doesn't exist, and so is 29 February in 2027.
+    assert read_date("30/02/2027: Impossible").stance is .NotADay
+    assert date_key("29/02/2027: Not a leap year") == NO_DATE
+    assert date_key("29/02/2028: Leap") == 20280229
+    // A two-digit year is not a year.
+    assert date_key("29/02/29: Short year") == NO_DATE
 }
 
-test "dates the draft lost come back from the document, once and in order" {
-    let document = "Date: 26 December 2026\n\nPay Rs. 620 by 10 January\n2027. Forms are due by 31 January 2027. Work runs from 1 February 2027 to 12 March 2027.\n\n<table><tr><td>Levy</td><td>Rs. 7,500</td><td>28 February 2027</td></tr></table>"
-    let draft = "From the notice of 26 December 2026.\n\n1. 31 January 2027: Return the form.\n2. 10 January 2027: Pay Rs. 620."
-    assert check_dates(draft, document) == "From the notice of 26 December 2026.\n\n1. 10 January 2027: Pay Rs. 620.\n2. 31 January 2027: Return the form.\n\n## Also in the document\n- Work runs from 1 February 2027 to 12 March 2027.\n- Levy  Rs. 7,500  28 February 2027"
-    let whole = "1. 1 February 2027 to 12 March 2027: Work\n2. 28 February 2027: Levy\n- 26 December 2026, 10 January 2027, 31 January 2027"
-    assert !check_dates(whole, document).contains("Also in the document")
-    let letter = "Dear Secretary,\n\nI will attend on 17 January 2027."
-    assert check_dates(letter, document) == letter
+test "a named-month date that cannot exist is refused, not rolled over" {
+    for impossible in ["30 February 2027", "31 April 2027", "29 February 2027", "32 January 2027"] {
+        let r = read_date(impossible)
+        assert !read_is_certain(r)
+        assert date_iso(r) == ""
+    }
+    // Century rule: 1900 is not a leap year, 2000 is.
+    assert read_date("29 February 1900").stance is .NotADay
+    assert date_iso(read_date("29 February 2000")) == "2000-02-29"
+    assert date_iso(read_date("29 February 2024")) == "2024-02-29"
 }
 
-test "a dated list that came without numbers gets them, and nothing else does" {
-    let bare = "From the notice.\n\n8 May 2027: Pay\n2 May 2027: Return the form\nReply to the office"
-    assert check_dates(bare, "") == "From the notice.\n\n1. 2 May 2027: Return the form\n2. 8 May 2027: Pay\n3. Reply to the office"
-    for same in ["Dear Asha,\n\n9 May 2027 suits me and the rest of the family: thank you.", "- 9 May 2027: Pay", "From the notice.\n1. Pay\n9 May 2027: b"] { assert check_dates(same, "") == same }
+test "a day and month with no year is reported, never given an invented year" {
+    let r = read_date("5 January: Pay the levy")
+    assert r.stance is .MissingYear && r.key == NO_DATE
+    assert date_iso(r) == ""
+    assert stance_note(r.stance) == "the year is not stated"
+}
+
+test "a month name with no day number is reported as such" {
+    let r = read_date("Due in January 2027")
+    assert r.stance is .NoDay && r.key == NO_DATE
+}
+
+test "number runs that do not form a date are not read as one" {
+    for not_a_date in ["Rs. 620", "Invoice 2027", "2,000 in cash", "2011 May 5000", "Call 12 34 56"] {
+        let r = read_date(not_a_date)
+        assert !read_is_certain(r)
+    }
+    // A four-digit run below the accepted year range is an amount or an identifier.
+    assert !read_is_certain(read_date("Bill 1500 of 2027"))
+}
+
+test "the year range is explicit, so an identifier is not a year" {
+    assert read_is_certain(read_date("5 May 1900"))
+    assert read_is_certain(read_date("5 May 2199"))
+    assert !read_is_certain(read_date("5 May 1899"))
+    assert !read_is_certain(read_date("5 May 2200"))
+    // A date in range but past the range's end is refused the same way.
+    assert read_date("5 May 2201").stance is .MissingYear
+}
+
+test "each stance has one plain sentence for the reader" {
+    assert stance_note(.Certain) == "" && stance_note(.Plain) == ""
+    for stated in [DateStance.AmbiguousOrder, DateStance.MissingYear, DateStance.NotADay, DateStance.NoDay, DateStance.Unreadable] {
+        assert !stance_note(stated).is_empty()
+    }
+    // The reasons are distinct, so a reader is never told the wrong thing.
+    assert stance_note(.AmbiguousOrder) != stance_note(.MissingYear)
+    assert stance_note(.NotADay) != stance_note(.NoDay)
+}
+
+test "a named month wins over a stray number pair in the same line" {
+    // "1. 5 May 2027 ... 12 31 2027" states May 5 certainly; the trailing pair must not make it
+    // ambiguous or replace it.
+    let r = read_date("5 May 2027: quote 12 31 2027 later")
+    assert read_is_certain(r) && r.key == 20270505
+}
+
+test "mixed-script text keeps its own words and gains no invented date" {
+    // A Devanagari numeral date is not read by this English model, and is not guessed at.
+    assert read_date("दिनांक १५ जनवरी २०२७").stance is .Plain
+    // But a Latin date inside Devanagari text is still read.
+    assert read_date("दिनांक 15 January 2027 तक").key == 20270115
+}
+
+test "a month and century boundary reads the right day on both sides" {
+    assert date_iso(read_date("31 December 2027: end")) == "2027-12-31"
+    assert date_iso(read_date("1 January 2100: start")) == "2100-01-01"
+    // The day after 28 February in a common year is 1 March; the reading of each is independent.
+    assert read_date("28 February 2027").key == 20270228
+    assert read_date("1 March 2027").key == 20270301
 }

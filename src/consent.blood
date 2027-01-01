@@ -1,0 +1,72 @@
+/// Consent to leave-the-device processing, behind a typed capability. The provider layers read
+/// it at the boundary, so a request is built only when the record says yes — fail-closed: a
+/// missing, malformed or revoked record is "no". The record is one small file in the data
+/// folder, written by `marrow agree` and deleted by `marrow revoke`, so revocation takes effect
+/// at the next request without a restart. The GUI toggle stays owner work while packaging is
+/// blocked (D-016).
+namespace marrow
+
+pub shareable service Consent {
+    /// Whether leave-the-device processing is agreed at this moment.
+    fn granted() -> bool fails { AppError };
+}
+
+/// The record on disk: the agreement and the Unix-seconds moment it was made.
+@derive(std.Json)
+priv struct ConsentRecord { granted: bool, at: i64 }
+
+pub const CONSENT_FILE: str = "consent.json"
+
+pub layer ConsentLive(path: str): Consent needs { std.sys.Fs } {
+    fn granted() -> bool fails { AppError } { consent_on_record(path) }
+}
+
+/// The record, when it exists and decodes as an agreement; anything else is no consent.
+priv fn consent_on_record(path: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(path, 4_096) catch { _ => return false }
+    let text = std.bytes.Bytes.into_str(move raw) catch { _ => return false }
+    consent_of(text)
+}
+
+/// Whether a record's text grants consent: only a whole record that says yes does. A truncated,
+/// malformed or `granted: false` record is no consent, which is what makes the gate fail-closed.
+priv fn consent_of(text: str) -> bool {
+    let got = std.json.decode<ConsentRecord>(text) catch { _ => return false }
+    got.granted
+}
+
+/// Fails unless leave-the-device processing is agreed right now. This is the one check every
+/// provider request makes before anything is built or sent.
+pub fn require_consent() needs { Consent } fails { AppError } {
+    if !Consent.granted()? {
+        fail AppError.NoConsent { detail: "nothing may be sent to a provider before you agree to it; run marrow agree" }
+    }
+}
+
+/// Records the agreement, with the moment it was made. The file lands in the app's data folder,
+/// which only Marrow writes to.
+///
+/// The message is the disclosure the reader gets *before* relying on the agreement, so it says
+/// what leaves the device, what stays on it, and what revoking can and cannot undo. Revoking
+/// cannot delete what a provider already received — claiming otherwise would be a promise this
+/// program cannot keep — and the draft files an approval wrote are the reader's own files, not
+/// something Marrow quietly removes.
+pub fn agree_to(data_dir: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let path = std.path.join(data_dir, CONSENT_FILE)
+    std.sys.Fs.make_dir_all(data_dir) catch { e => fail io_error(data_dir, e) }
+    let record = ConsentRecord { granted: true, at: unix_seconds() }
+    std.sys.write_text(path, "${std.json.encode(record)}\n") catch { e => fail io_error(path, e) }
+    "Marrow may now send the document text, the prompt and any recording you choose to the provider, which reads, drafts, translates or speaks them.\nEverything else stays on this device: the queue, the source extract, drafts, translations and every exported file. Nothing is sent while you review, list, export or forget.\nRun marrow revoke to stop further requests. That cannot recall what a provider already received, and it does not delete draft files an approval already wrote."
+}
+
+/// Takes the agreement back by deleting the record: there is nothing left to hold consent with.
+/// Revoking when nothing is recorded is fine, and says so. The message states the limit as well:
+/// this stops every further request, but it cannot reach back to a provider that already has the
+/// text, and it does not touch the draft files an approval wrote.
+pub fn revoke_consent(data_dir: str) -> str needs { std.sys.Fs } fails { AppError } {
+    let path = std.path.join(data_dir, CONSENT_FILE)
+    let kind = path_kind(path)?
+    if kind is .Nothing { return "No consent was on record. Nothing can leave the device.".clone() }
+    std.sys.Fs.remove(path) catch { e => fail io_error(path, e) }
+    "Consent revoked. Nothing can leave the device until you run marrow agree again. Requests already sent cannot be recalled, and draft files an approval wrote stay where they are."
+}

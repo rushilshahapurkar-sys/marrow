@@ -1,11 +1,35 @@
 "use client";
 
 import { useState } from "react";
+import { csvFor, exportName, icsFor, jsonFor, mailtoFor } from "@/lib/exports";
+import { provenanceFor } from "@/lib/provenance";
+import { evidenceFor, sourceSegments } from "@/lib/evidence";
 import { LANGUAGES, languageName, MAX_PROMPT, proseLines } from "@/lib/text";
 import { DownloadIcon, PlayIcon, StopIcon } from "./icons";
-import { saveDraft } from "./Rail";
+import { save, saveDraft } from "./Rail";
 import { StepLine } from "./StepLine";
 import { shown, writer, type Artifact, type Item, type Marrow } from "./useMarrow";
+
+/** Copies the draft text to the clipboard. Uses the Clipboard API when available, and falls
+    back to a hidden textarea + execCommand for browsers without it. Returns whether it
+    succeeded. */
+async function copyDraft(title: string, body: string): Promise<boolean> {
+  const text = [title.trim(), ...proseLines(body).map((l) => l.text)].join("\n");
+  if (navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* fall through */ }
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch { return false; }
+}
 
 /** One item: what was done to it, the document, and the one place it is decided. */
 export function Pane({ item, marrow }: { item: Item; marrow: Marrow }) {
@@ -21,7 +45,10 @@ export function Pane({ item, marrow }: { item: Item; marrow: Marrow }) {
 
       <div tabIndex={0} role="region" aria-label={artifact ? "Draft" : "Progress"} className="min-h-0 flex-1 overflow-y-auto px-8 py-6 outline-offset-[-2px] max-sm:px-4">
         {artifact ? (
-          <Document artifact={artifact} dim={marrow.changing} />
+          <>
+            <Document artifact={artifact} dim={marrow.changing} />
+            {item.kind === "draft" && <SourceReview item={item} artifact={artifact} />}
+          </>
         ) : (
           <div className="max-w-[640px]" aria-live="polite">
             {steps.length > 0 && <ol aria-label="Sarvam calls">{steps.map((s) => <StepLine key={s.id} step={s} />)}</ol>}
@@ -85,6 +112,55 @@ function Document({ artifact, dim }: { artifact: Artifact; dim: boolean }) {
   );
 }
 
+/** What the source document holds for this draft, stated honestly: every action is matched
+    against the extracted paragraphs, relevant actions with unverified claims are called out in
+    amber, and the full extract stays readable. Nothing invents page numbers or confidence
+    scores. */
+function SourceReview({ item, artifact }: { item: Item; artifact: Artifact }) {
+  const [open, setOpen] = useState(false);
+  const original = artifact.versions[artifact.first]!;
+  const made = evidenceFor(original.body, item.extract);
+  const segments = sourceSegments(item.extract);
+  const unverified = made.filter((m) => m.status === "unverified" || !m.factsVerified).length;
+  return (
+    <div className="px-8 pb-4 max-sm:px-4">
+      <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className="t-press text-small text-muted underline underline-offset-2 hover:text-bone">
+        {open ? "Hide the source" : `Check against the source${unverified ? ` (${unverified} not found)` : ""}`}
+      </button>
+      {open && (
+        <div className="mt-3 max-h-72 space-y-3 overflow-y-auto rounded-control border border-control bg-canvas p-4 text-small">
+          {made.map((m, i) => (
+            <div key={i} className="space-y-1">
+              <p className="break-words">{m.what}</p>
+              {m.status === "relevant" ? (
+                <>
+                  {m.segments.slice(0, 1).map((s) => <p key={s.index} className="break-words text-muted">Source, paragraph {s.index + 1}: {s.text}</p>)}
+                  {!m.factsVerified && <p className="break-words text-amber">Some claims are not in the source - check them before approving.</p>}
+                </>
+              ) : (
+                <p className="break-words text-amber">Not found in the source - check this before relying on it.</p>
+              )}
+              {m.amounts.length > 0 && (
+                <p className="break-words text-muted">
+                  {m.amounts.map((a, j) => `${a} (${m.amountsVerified[j] ? "in source" : "not in source"})`).join(", ")}
+                </p>
+              )}
+              {m.identifiers.length > 0 && (
+                <p className="break-words text-muted">
+                  {m.identifiers.map((id) => `${id} (${item.extract.includes(id) ? "in source" : "not in source"})`).join(", ")}
+                </p>
+              )}
+            </div>
+          ))}
+          <p className="pt-1 text-muted">The full extract, as the reader got it:</p>
+          {segments.map((s) => <p key={s.index} className="break-words text-muted">{s.text}</p>)}
+          {item.note && <p className="border-t border-control pt-2 text-muted">{item.note}</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Refine({ item, marrow }: { item: Item; marrow: Marrow }) {
   const [request, setRequest] = useState("");
   const { changing, refining } = marrow;
@@ -139,9 +215,53 @@ function Outcome({ item, marrow }: { item: Item; marrow: Marrow }) {
   const did = status === "Approved" || status === "Sorted";
   return (
     <div data-tour="decide" className={`${footer} t-page`}>
+      {did && (
+        <button type="button" onClick={() => marrow.forget(item.id)} className="t-press flex h-10 shrink-0 items-center rounded-control border border-control px-4 text-small text-muted hover:text-bone">
+          Delete
+        </button>
+      )}
       <p className="min-w-0 flex-1 text-small text-muted"><span className="mr-2 font-medium text-bone">{status}</span>{text} {did && <span className="break-all font-mono">{target}</span>}</p>
       {status === "Approved" && kind === "draft" && <button type="button" onClick={() => saveDraft(item)} className={action}><DownloadIcon />Download .md</button>}
+      {status === "Approved" && kind === "draft" && <Exports item={item} />}
       {status === "Sorted" && <button type="button" onClick={() => marrow.undo(item.id)} className={action}>Undo</button>}
+    </div>
+  );
+}
+
+/** What else an approved draft can become. The calendar is offered only when the draft has a
+    dated action, and the document's own words never become events. */
+function Exports({ item }: { item: Item }) {
+  const draft = shown(item.artifact!);
+  const [more, setMore] = useState(false);
+  const action = "t-press flex h-10 shrink-0 items-center gap-2 rounded-control bg-control px-4 hover:bg-control-hover";
+  const ics = icsFor(draft.title, draft.body);
+  if (!ics && !draft.body.trim()) return null;
+  const made = evidenceFor(draft.body, item.extract);
+  const provenance = provenanceFor({
+    reading: item.by,
+    unverifiedCount: made.filter((m) => m.status === "unverified").length,
+    actionCount: made.length,
+    coverage: item.note ? [item.note] : [],
+    approved: item.status === "Approved",
+  });
+  return (
+    <div className="relative">
+      <button type="button" onClick={() => setMore(!more)} aria-expanded={more} className={action}>
+        <DownloadIcon />More{more ? " ↑" : " ↓"}
+      </button>
+      {more && (
+        <div className="absolute bottom-12 right-0 z-10 flex flex-col gap-1 rounded-control bg-control p-2 shadow-[0_16px_32px_-8px_#0c0a0a]">
+          {ics && (
+            <button type="button" onClick={() => save(exportName(draft.title, "ics"), ics, "text/calendar")} className="t-press rounded-control px-3 py-2 text-left text-small text-bone hover:bg-control-hover">Calendar .ics</button>
+          )}
+          {csvFor(draft.body) && (
+            <button type="button" onClick={() => save(exportName(draft.title, "csv"), csvFor(draft.body), "text/csv")} className="t-press rounded-control px-3 py-2 text-left text-small text-bone hover:bg-control-hover">Table .csv</button>
+          )}
+          <button type="button" onClick={() => save(exportName(draft.title, "json"), jsonFor(draft.title, draft.body, provenance), "application/json")} className="t-press rounded-control px-3 py-2 text-left text-small text-bone hover:bg-control-hover">Data .json</button>
+          <button type="button" onClick={() => void copyDraft(draft.title, draft.body)} className="t-press rounded-control px-3 py-2 text-left text-small text-bone hover:bg-control-hover">Copy text</button>
+          <a href={mailtoFor(draft.title, draft.body)} className="t-press rounded-control px-3 py-2 text-left text-small text-bone hover:bg-control-hover">Email draft</a>
+        </div>
+      )}
     </div>
   );
 }

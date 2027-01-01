@@ -1,0 +1,87 @@
+namespace marrow
+
+/// Contract checks for the consent gate: nothing is agreed until it is recorded, a malformed or
+/// forged-looking record is "no", and revoking stops the next request, not the next session.
+test "with no record, nothing may be sent" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { ConsentLive("/data/consent.json") } {
+            let got: Result<(), AppError> = try require_consent()
+            assert got.err() is .Some(AppError.NoConsent { .. })
+        }
+    }
+}
+
+test "agreeing records consent, and revoking takes it back at once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { ConsentLive("/data/consent.json") } {
+            let refused: Result<(), AppError> = try require_consent()
+            assert refused.err() is .Some(AppError.NoConsent { .. })
+            agree_to("/data")?
+            let got: Result<(), AppError> = try require_consent()
+            assert got.is_ok()
+            revoke_consent("/data")?
+            let refused: Result<(), AppError> = try require_consent()
+            assert refused.err() is .Some(AppError.NoConsent { .. })
+            // Revoking again with nothing recorded stays fine.
+            assert revoke_consent("/data")?.contains("No consent was on record")
+        }
+    }
+}
+
+test "a record that isn't a whole consent record is no consent" {
+    assert !consent_of("{\"granted\":true")
+    assert !consent_of("{\"granted\":false,\"at\":1}\n")
+    assert !consent_of("")
+    assert !consent_of("yes")
+    assert consent_of("{\"granted\":true,\"at\":1}")
+}
+
+test "the record names the moment the agreement was made" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        agree_to("/data")?
+        let text = std.bytes.Bytes.into_str(std.sys.Fs.read_regular_bounded("/data/consent.json", 4_096) catch { _ => fail AppError.Io { path: "/data/consent.json", detail: "unread" } })?
+        assert text.starts_with("{\"granted\":true,\"at\":")
+        assert text.ends_with("}\n")
+    }
+}
+
+test "agreeing discloses what leaves, what stays, and what revoking cannot undo" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let told = agree_to("/data")?
+        // What goes to the provider, named concretely rather than as "data".
+        assert told.contains("document text")
+        assert told.contains("recording")
+        // What stays on the device, so the reader can see the agreement is not open-ended.
+        assert told.contains("Everything else stays on this device")
+        assert told.contains("Nothing is sent while you review, list, export or forget")
+        // The honest limit: a provider that already has the text cannot be reached back into.
+        assert told.contains("cannot recall what a provider already received")
+        // And an approved draft is the reader's own file, not something revocation removes.
+        assert told.contains("does not delete draft files an approval already wrote")
+    }
+}
+
+test "revoking stops the next request and states what it cannot take back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        agree_to("/data")?
+        let told = revoke_consent("/data")?
+        assert told.contains("Nothing can leave the device")
+        assert told.contains("Requests already sent cannot be recalled")
+        assert told.contains("draft files an approval wrote stay where they are")
+    }
+}
+
+test "consent that cannot be read is refused, so a broken fold cannot let data out" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // A directory where the record should be is not a record.
+        std.sys.Fs.make_dir_all("/data/consent.json/inside")?
+        provide { ConsentLive("/data/consent.json") } {
+            let refused: Result<(), AppError> = try require_consent()
+            assert refused.err() is .Some(AppError.NoConsent { .. })
+        }
+    }
+    // A record that has been emptied or truncated is not an agreement either.
+    assert !consent_of("{\"granted\":tru")
+    assert !consent_of("{\"at\":1}")
+    assert !consent_of("null")
+}

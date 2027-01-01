@@ -36,21 +36,54 @@ test "items survive reopening the database file" {
     }
 }
 
-test "approval marks the item and logs the undo record together" {
+test "approval marks the item, logs the undo record and opens a journal intent together" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         provide { DbLive("/data/marrow.db") } {
             let id = Db.insert_item(new_item("one", Action.SaveDraft))?
-            let undo_id = Db.begin_approval(id, SAVE_OP, .Approved)?
+            let made = Db.begin_approval(id, SAVE_OP, .Approved, 0, "hash-1", 0)?
+            assert made.state is .Intent && made.revision == 0 && made.content_hash == "hash-1" && made.op == SAVE_OP
             assert Db.get_item(id)?.status == Status.Approved
-            assert Db.undo_entries(id)? == [UndoEntry { id: undo_id, item_id: id, op: SAVE_OP, executed_at: 0 }]
+            assert Db.undo_entries(id)? == [UndoEntry { id: made.undo_id, item_id: id, op: SAVE_OP, executed_at: 0 }]
+            let open = Db.journal_open(id)?
+            let .Some(open) = open else { assert false; return }
+            assert open.id == made.id && open.item_id == id && open.undo_id == made.undo_id
 
-            let again: Result<i64, AppError> = try Db.begin_approval(id, SAVE_OP, .Approved)
+            let again: Result<JournalEntry, AppError> = try Db.begin_approval(id, SAVE_OP, .Approved, 0, "hash-1", 0)
             assert again.err() == .Some(AppError.NotPending { id, status: Status.Approved })
             assert Db.undo_entries(id)?.len() == 1
 
-            Db.cancel_approval(id, undo_id)?
+            Db.cancel_approval(id, made.undo_id)?
             assert Db.get_item(id)?.status == Status.Pending
             assert Db.undo_entries(id)?.is_empty()
+            assert (Db.journal_open(id)?) is .None
+        }
+    }
+}
+
+test "an approval for the revision the reader saw is the only one that lands" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { DbLive("/data/marrow.db") } {
+            let id = Db.insert_item(new_item("one", Action.SaveDraft))?
+            Db.save_refinement(id, "one changed", "new body", "Sarvam 105B", .None)?
+            let stale: Result<JournalEntry, AppError> = try Db.begin_approval(id, SAVE_OP, .Approved, 0, "hash", 0)
+            assert stale.err() == .Some(AppError.Stale { id })
+            assert Db.get_item(id)?.status == Status.Pending
+            let made = Db.begin_approval(id, SAVE_OP, .Approved, 1, "hash", 0)?
+            assert made.revision == 1
+            assert Db.get_item(id)?.status == Status.Approved
+        }
+    }
+}
+
+test "a settled journal entry is history, and only an open one can move" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { DbLive("/data/marrow.db") } {
+            let id = Db.insert_item(new_item("one", Action.SaveDraft))?
+            let made = Db.begin_approval(id, SAVE_OP, .Approved, 0, "hash", 0)?
+            Db.journal_mark(made.id, .Applied, .None)?
+            assert (Db.journal_open(id)?) is .None
+            let closed: Result<(), AppError> = try Db.journal_mark(made.id, .Failed, .Some("late"))
+            assert closed.err() == .Some(AppError.BadRow { detail: "journal ${made.id} is not open" })
         }
     }
 }
@@ -60,9 +93,9 @@ test "a skipped or unknown item can't be approved" {
         provide { DbLive("/data/marrow.db") } {
             let id = Db.insert_item(new_item("one", Action.SaveDraft))?
             Db.skip_item(id)?
-            let skipped: Result<i64, AppError> = try Db.begin_approval(id, SAVE_OP, .Approved)
+            let skipped: Result<JournalEntry, AppError> = try Db.begin_approval(id, SAVE_OP, .Approved, 0, "hash", 0)
             assert skipped.err() == .Some(AppError.NotPending { id, status: Status.Skipped })
-            let missing: Result<i64, AppError> = try Db.begin_approval(99, SAVE_OP, .Approved)
+            let missing: Result<JournalEntry, AppError> = try Db.begin_approval(99, SAVE_OP, .Approved, 0, "hash", 0)
             assert missing.err() == .Some(AppError.NotFound { id: 99 })
         }
     }
@@ -91,7 +124,7 @@ test "activity lists decisions by when they were made, with the file change" {
             std.sys.Clock.Test.advance(std.time.seconds(10))
             Db.skip_item(3)?
             std.sys.Clock.Test.advance(std.time.seconds(10))
-            let _ = Db.begin_approval(1, SAVE_OP, .Approved)?
+            let _ = Db.begin_approval(1, SAVE_OP, .Approved, 0, "hash", 0)?
             let done = Db.list_activity()?
             assert done.len() == 2
             assert done[0].item.id == 1 && done[0].op == .Some(SAVE_OP) && done[0].decided_at == .Some(20)

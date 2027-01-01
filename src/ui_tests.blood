@@ -21,7 +21,7 @@ priv layer DialogPicks(path: str): FileDialog {
 }
 
 /// Sends one message through `update` with channels nobody else uses. True when it asked for the sound to stop.
-priv fn stops_after(mut s: State, move msg: Msg) -> bool needs { FsWrite, Db, std.sys.Clock } {
+priv fn stops_after(mut s: State, move msg: Msg) -> bool needs { FsRead, FsWrite, Db, std.sys.Clock } {
     let stops = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move stops)
     let jobs = std.sync.Channel.new<Work>(1)
@@ -34,11 +34,11 @@ priv fn stops_after(mut s: State, move msg: Msg) -> bool needs { FsWrite, Db, st
     stops.try_recv() is .Ok(_)
 }
 
-priv fn send(mut s: State, move msg: Msg) needs { FsWrite, Db, std.sys.Clock } { let _ = stops_after(mut s, move msg) }
+priv fn send(mut s: State, move msg: Msg) needs { FsRead, FsWrite, Db, std.sys.Clock } { let _ = stops_after(mut s, move msg) }
 
 test "approve acts on one card, then stays off until unlocked" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } {
             for title in ["one", "two", "three"] { let _ = queue(title, .SaveDraft)? }
             let s = open_state(settings(true))
             assert s.loaded && s.cards.len() == 3 && s.selected is .None
@@ -75,7 +75,7 @@ test "approve acts on one card, then stays off until unlocked" {
 
 test "a refused approval keeps the card and says why" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } {
             let id = queue("Move it", .MoveFile { src: "/Users/me/gone.pdf", dst: "/Users/me/Bills/gone.pdf" })?
             let s = open_state(settings(true))
             assert s.cards[0].action == "Move file" && s.cards[0].target == "~/gone.pdf → ~/Bills/gone.pdf"
@@ -88,7 +88,7 @@ test "a refused approval keeps the card and says why" {
 
 test "a finished capture leaves the selection alone, and a failed one gives the text back" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } {
             let _ = queue("old", .SaveDraft)?
             let s = open_state(settings(true))
             send(mut s, .Select { id: 1 })
@@ -123,7 +123,7 @@ test "a finished capture leaves the selection alone, and a failed one gives the 
 
 test "captures that can't start say so or do nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } {
             let s = open_state(settings(false))
             send(mut s, .TypedPrompt("   "))
             send(mut s, .Submit)
@@ -222,7 +222,7 @@ test "Pulse runs a chore from the window, and Undo in Activity puts the file bac
 
 test "a language is translated once, holds the buttons as it lands, and is what gets approved" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } {
             let id = queue("Pay rent", .SaveDraft)?
             let s = open_state(settings(true))
             send(mut s, .Select { id })
@@ -254,7 +254,7 @@ test "a language is translated once, holds the buttons as it lands, and is what 
 
 test "Listen reads the draft in its language, and anything that takes its Stop button away stops it" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } {
             let id = queue("Pay rent", .SaveDraft)?
             let other = queue("Other", .SaveDraft)?
             Db.save_translation(id, Translation { lang: "hi-IN", title: "किराया", body: "नमस्ते" })?
@@ -295,7 +295,7 @@ test "Listen reads the draft in its language, and anything that takes its Stop b
 
 test "a recording is transcribed in the status line and marked VOICE in the queue" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } {
             let s = open_state(settings(true))
             send(mut s, .TypedPrompt("remind me"))
             s.file = "/Users/me/New Recording 4.m4a"
@@ -519,7 +519,7 @@ test "where the system has no picker, Attach asks the dialog program and keeps i
 
 test "Attach starts a new task with the file Finder gave, and cancelling changes nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data"), ui.desktop.Host.Memory, DialogPicks("") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data"), ui.desktop.Host.Memory, DialogPicks("") } {
             let id = queue("one", .SaveDraft)?
             let s = open_state(settings(true))
             send(mut s, .Select { id })
@@ -540,7 +540,7 @@ test "Attach starts a new task with the file Finder gave, and cancelling changes
 
 test "a refinement holds the draft until its new words land, and Approve writes those" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } {
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } {
             let id = queue("Letter", .SaveDraft)?
             let other = queue("Other", .SaveDraft)?
             let s = open_state(settings(true))
@@ -581,8 +581,8 @@ test "a refinement holds the draft until its new words land, and Approve writes 
 }
 
 test "the new words land with the buttons held, and stop the old ones being read out" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, DialogPicks("") } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed, ui.desktop.Host.Memory, DialogPicks("") } {
+            provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } {
             let id = queue("Letter", .SaveDraft)?
             let s = open_state(settings(true))
             send(mut s, .Select { id })
@@ -670,7 +670,7 @@ test "the help card opens from the status strip, closes, and lets nothing throug
     assert click(mut scene, mut s, button.x + button.w / 2.0, button.y + button.h / 2.0) == toggle
     assert press(mut scene, mut s, .Enter, ui.Mods { cmd: true }) == "${std.text.show(Msg.Approve { id: 3 })};"
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        provide { DbLive("/data/marrow.db"), FsWriteLive(HOME, "/data") } { send(mut s, .ToggleHelp) }
+        provide { DbLive("/data/marrow.db"), FsReadLive(HOME), FsWriteLive(HOME, "/data") } { send(mut s, .ToggleHelp) }
     }
     assert s.help_open
     // A new scene: this one keeps the shortcuts it was first drawn with.

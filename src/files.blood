@@ -23,6 +23,16 @@ pub struct Stamp { pub size: u64, pub modified: i64 }
 pub shareable service FsWrite {
     fn write_new(path: str, text: str) fails { AppError };
     fn move_new(src: str, dst: str) fails { AppError };
+    /// Whether a regular file stands at `path`, which must be a folder the app may change.
+    fn has_file(path: str) -> bool fails { AppError };
+    /// Removes a file the app itself wrote inside its data folder. Never a user's file.
+    fn remove(path: str) fails { AppError };
+    /// The bytes of a file the app itself wrote in its data folder, to check what landed.
+    fn read_own(path: str) -> Vec<u8> fails { AppError };
+    /// Publishes a staged file that was written beside its destination: the destination is
+    /// claimed only while it is still empty, and the staged bytes then replace that claim in one
+    /// rename. Returns the hash of the bytes that were published.
+    fn publish_new(staged: str, dst: str) -> str fails { AppError };
 }
 
 pub layer FsReadLive(home: str): FsRead needs { std.sys.Fs } {
@@ -39,6 +49,10 @@ pub layer FsReadLive(home: str): FsRead needs { std.sys.Fs } {
 pub layer FsWriteLive(home: str, data_dir: str): FsWrite needs { std.sys.Fs } {
     fn write_new(path: str, text: str) fails { AppError } { write_new_in(data_dir, path, text)? }
     fn move_new(src: str, dst: str) fails { AppError } { move_new_in(home, src, dst)? }
+    fn has_file(path: str) -> bool fails { AppError } { has_file_in(home, data_dir, path)? }
+    fn remove(path: str) fails { AppError } { remove_in(data_dir, path)? }
+    fn read_own(path: str) -> Vec<u8> fails { AppError } { read_own_in(data_dir, path)? }
+    fn publish_new(staged: str, dst: str) -> str fails { AppError } { publish_new_in(data_dir, staged, dst)? }
 }
 
 /// Whether `path` is inside `root` once `.` and `..` are folded.
@@ -166,4 +180,43 @@ priv fn move_new_in(home: str, src: str, dst: str) needs { std.sys.Fs } fails { 
             fail io_error(src, e)
         }
     }
+}
+
+/// A regular file at `path`, but only where the app may already change files: the folders it may
+/// move between, or its own data folder.
+priv fn has_file_in(home: str, data_dir: str, path: str) -> bool needs { std.sys.Fs } fails { AppError } {
+    let real = real_path(path)?
+    if !(is_movable_path(real, real_path(home)?) || is_inside(real, real_path(data_dir)?)) { fail AppError.Refused { path: path.clone() } }
+    path_kind(path)? is .File
+}
+
+/// Removes a file, but only inside the app's own data folder: staged drafts, never user files.
+priv fn remove_in(data_dir: str, path: str) needs { std.sys.Fs } fails { AppError } {
+    if !is_inside(real_path(path)?, real_path(data_dir)?) { fail AppError.Refused { path: path.clone() } }
+    std.sys.Fs.remove(path) catch { e => fail io_error(path, e) }
+}
+
+/// Reads a file back, but only inside the app's own data folder.
+priv fn read_own_in(data_dir: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
+    if !is_inside(real_path(path)?, real_path(data_dir)?) { fail AppError.Refused { path: path.clone() } }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_DOCUMENT_BYTES) catch { e => fail io_error(path, e) }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+/// Publishes a staged file under `data_dir` onto `dst`, also under `data_dir`, and answers with
+/// the hash of the bytes it published, read back from the staged file before the rename.
+priv fn publish_new_in(data_dir: str, staged: str, dst: str) -> str needs { std.sys.Fs } fails { AppError } {
+    if !is_inside(real_path(staged)?, real_path(data_dir)?) { fail AppError.Refused { path: staged.clone() } }
+    if !is_inside(real_path(dst)?, real_path(data_dir)?) { fail AppError.Refused { path: dst.clone() } }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(staged, MAX_DOCUMENT_BYTES) catch { e => fail io_error(staged, e) }
+    let hash = std.enc.hex_32(std.hash.blake3(std.bytes.Bytes.into_vec(move raw)))
+    let claim = std.sys.Fs.open(dst, std.sys.OpenHow.CreateNew) catch { e => fail io_error(dst, e) }
+    std.sys.Fs.close_quiet(move claim)
+    std.sys.Fs.rename(staged, dst) catch {
+        e => {
+            let _ = try std.sys.Fs.remove(dst)
+            fail io_error(staged, e)
+        }
+    }
+    hash
 }

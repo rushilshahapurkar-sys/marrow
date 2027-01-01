@@ -1,0 +1,47 @@
+namespace marrow
+
+/// CSV export of an approved draft: one row per dated action, `date,what`. Only a date the source
+/// states certainly gets a `date` cell, using the shared `date_read` model, so a guessed or
+/// ambiguous date never appears as a date a reader could sort or filter by; those lines are carried
+/// as rows with a blank date and the reason in `date_note`. `what` keeps the document's own words.
+/// Escaping covers commas, quotes and newlines, and a leading formula character is apostrophe-guarded
+/// so a spreadsheet cannot run the action.
+/// Escapes one CSV cell and guards a leading `=`, `+`, `-` or `@` with an apostrophe, so a
+/// spreadsheet cannot run a hostile action as a formula. In `csv_for` the date cell is machine-made
+/// and `what` is guarded, so the guard is defense in depth.
+pub fn csv_cell(text: str) -> str {
+    let guarded = if text.starts_with("=") || text.starts_with("+") || text.starts_with("-") || text.starts_with("@") {
+        "'${text}"
+    } else {
+        text.clone()
+    }
+    if guarded.contains(",") || guarded.contains("\"") || guarded.contains("\n") {
+        "\"${guarded.replace("\"", "\"\"")}\""
+    } else {
+        guarded
+    }
+}
+
+/// The whole approved draft as CSV: a header row, then one row per action line in reading order.
+/// A line with no date token at all is skipped: it is prose or a note, not an action. A line with a
+/// date-like token that could not be read certainly keeps its row, with an empty `date` and the
+/// reason in `date_note`, so nothing is silently dropped and nothing is guessed.
+pub fn csv_for(body: str) -> str {
+    let rows: u64 = 0
+    let out: str = "date,what,date_note"
+    for line in body.split("\n") {
+        let clean = line.trim()
+        let skip = marker_len(clean)
+        if skip == 0 { continue }
+        let what = clean[skip..clean.len()].clone()
+        let read = read_date(what)
+        if read.stance is .Plain { continue }
+        let date = date_iso(read)
+        let note = if read.stance is .Certain { "" } else { stance_note(read.stance) }
+        let comma = "\r\n"
+        out = "${out}${comma}${date},${csv_cell(what)},${csv_cell(note)}"
+        rows = rows + 1
+    }
+    if rows == 0 { return "" }
+    "${out}\r\n"
+}

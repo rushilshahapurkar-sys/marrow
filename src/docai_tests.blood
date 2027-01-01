@@ -36,7 +36,7 @@ priv fn poll(status: u16, body: str) -> Poll { Poll { status, body: body.clone()
 priv fn read_with(started: Poll, polls: Vec<Poll>, results: str) -> (Result<str, AppError>, u64) {
     provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/doc-ai/v1/job/parse", started.status, started.body)
-        let got: Result<str, AppError> = provide { JobClock(polls, results) } {
+        let got: Result<str, AppError> = provide { JobClock(polls, results), ConsentOn, LooseBudget } {
             try run_parse_job("test-key", b"%PDF")
         }
         (move got, http.ClientStubCtrl.request_count())
@@ -67,7 +67,7 @@ test "a document goes from submit through pending to a queued draft with its ext
         std.sys.write_text("/Users/me/bill.pdf", "%PDF bill")?
         http.ClientStubCtrl.on_post("/doc-ai/v1/job/parse", 201, STARTED)
         provide { JobClock([poll(200, PENDING), poll(200, COMPLETED)], RESULTS) } {
-            provide { DbLive("/data/marrow.db"), FsReadLive(HOME), DocAiLive("test-key"), SarvamSeesDocument } {
+            provide { DbLive("/data/marrow.db"), FsReadLive(HOME), ConsentOn, LooseBudget, DocAiLive("test-key"), SarvamSeesDocument } {
                 let got = capture_with("draft a reminder", .Some("~/bill.pdf"))
                 assert got == .Ok(1)
                 let item = Db.get_item(1)?
@@ -219,5 +219,39 @@ test "a symbolic link can't lead a read out of the home folder" {
             }
             assert FsRead.read_file("$home/bill.pdf")? == std.bytes.of_str("bill")
         }
+    }
+}
+
+test "every request a retry makes is charged once, and a refused one charges nothing" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/doc-ai/v1/job/parse", 201, STARTED)
+        // Two transient poll failures, then a pending check, then the completed job.
+        let polls: Vec<Poll> = [poll(503, ""), poll(429, ""), poll(200, PENDING), poll(200, COMPLETED)]
+        let charged: u64 = 0
+        let got: Result<str, AppError> = provide { JobClock(polls, RESULTS), ConsentOn, TallyBudget } {
+            try {
+                let text = run_parse_job("test-key", b"%PDF")?
+                assert text == EXTRACT
+                charged = BudgetTally.charged_calls()
+                text
+            }
+        }
+        assert got.is_ok()
+        // The submit is one charged upload, four status polls and one results fetch, so
+        // nothing is free and nothing is counted twice.
+        assert charged == 6
+        assert charged == http.ClientStubCtrl.request_count()
+    }
+}
+
+test "a request the allowance refuses is charged nothing and sends nothing" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/doc-ai/v1/job/parse", 201, STARTED)
+        // An allowance with nothing left fails closed before the request is built.
+        let got: Result<str, AppError> = provide { JobClock([], ""), ConsentOn, ExhaustedBudget } {
+            try run_parse_job("test-key", b"%PDF")
+        }
+        assert got.err() is .Some(AppError.BudgetSpent { .. })
+        assert http.ClientStubCtrl.request_count() == 0
     }
 }

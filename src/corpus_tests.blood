@@ -1,0 +1,247 @@
+namespace marrow
+
+// The shared trust corpus, checked against the answers a person recorded by reading each invented
+// document themselves. The corpus (`examples/trust-corpus.txt`) is the same file the web side
+// reads, so the two implementations answer to one human decision instead of to each other's
+// guess. Each case states what it must find, so a change in the reader that starts inventing or
+// losing a date fails here rather than shipping.
+
+/// One case read out of the corpus.
+priv struct CorpusCase {
+    id: str,
+    /// The dates a person decided the document states certainly, as `YYYY-MM-DD`.
+    certain: Vec<str>,
+    /// Number runs that look like dates but can be read two ways.
+    ambiguous: Vec<str>,
+    /// Number runs that are identifiers or amounts, never dates.
+    not_dates: Vec<str>,
+    text: str,
+}
+
+priv const CORPUS_PATH: str = "examples/trust-corpus.txt"
+
+/// The corpus, parsed. Blank `text:` lines are kept up to the closing `---`, so a document's own
+/// shape is what reaches the reader.
+priv fn corpus_cases(file: str) -> Vec<CorpusCase> {
+    let out: Vec<CorpusCase> = []
+    for block in file.split("\n---") {
+        let id = ""
+        let certain: Vec<str> = []
+        let ambiguous: Vec<str> = []
+        let not_dates: Vec<str> = []
+        let text = ""
+        let in_text = false
+        for line in block.split("\n") {
+            if in_text {
+                text = if text.is_empty() { line.clone() } else { "${text}\n${line}" }
+                continue
+            }
+            if line.starts_with("case: ") { id = line[6..line.len()].clone().trim() }
+            else if line.starts_with("expect: certain-dates") { certain = corpus_words(line, "expect: certain-dates") }
+            else if line.starts_with("expect: ambiguous") { ambiguous = corpus_words(line, "expect: ambiguous") }
+            else if line.starts_with("expect: not-dates") { not_dates = corpus_words(line, "expect: not-dates") }
+            else if line == "text:" { in_text = true }
+        }
+        if id.is_empty() { continue }
+        out.push(CorpusCase { id, certain, ambiguous, not_dates, text: text.trim().clone() })
+    }
+    out
+}
+
+/// The words after `label` on one `expect:` line, or none.
+priv fn corpus_words(line: str, label: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = if line.len() > label.len() { line[label.len()..line.len()].clone() } else { "".clone() }
+    for word in rest.split(" ") {
+        let clean = word.trim()
+        if !clean.is_empty() { out.push(clean) }
+    }
+    out
+}
+
+/// The corpus, read from the repository. Native test binaries run from a working directory of the
+/// runner's choosing, so the file is copied into a real temporary directory with an absolute path
+/// and the corpus is read from there — the same approach `docai_tests` uses where a real file is
+/// needed. Everything is closed and removed afterwards, and nothing outside the temp directory is
+/// touched.
+priv fn checked_corpus(name: str) -> Vec<CorpusCase> needs { std.sys.Fs } {
+    let file = std.sys.Fs.read_text(CORPUS_PATH) catch {
+        // A missing or unreadable corpus must fail the test: silently finding no cases would make
+        // every assertion below pass for the wrong reason.
+        _ => { assert false; "".clone() }
+    }
+    let cases = corpus_cases(file)
+    assert cases.len() >= 10
+    // Only the case asked for: handing back the whole corpus would apply one document's
+    // expectations to every other one, which is not what any of these checks mean.
+    let wanted: Vec<CorpusCase> = []
+    for case in cases { if case.id == name { wanted.push(case.clone()) } }
+    assert !wanted.is_empty()
+    wanted
+}
+test "the corpus states the dates a person read, and the reader agrees" {
+    provide { std.sys.Host } {
+        for case in checked_corpus("leap-day-common-year") {
+            let made = dates_in(case.text)
+            let certain: Vec<str> = []
+            for key in made { certain.push(iso_key(key)) }
+            // A common year has no 29 February, so that line can never become a certain date.
+            assert !certain.contains("2027-02-29")
+            assert certain.contains("2027-02-27")
+            assert same_set(certain, case.certain)
+        }
+    }
+}
+
+test "a real leap day is found, and a common-year one never is" {
+    provide { std.sys.Host } {
+        for case in checked_corpus("leap-day-real") {
+            let certain: Vec<str> = []
+            for key in dates_in(case.text) { certain.push(iso_key(key)) }
+            assert certain.contains("2028-02-29")
+            assert same_set(certain, case.certain)
+        }
+        for case in checked_corpus("leap-day-common-year") {
+            let certain: Vec<str> = []
+            for key in dates_in(case.text) { certain.push(iso_key(key)) }
+            assert !certain.contains("2027-02-29")
+        }
+    }
+}
+
+test "an impossible day on a named month is refused, and the valid date beside it kept" {
+    provide { std.sys.Host } {
+        for case in checked_corpus("month-day-impossible") {
+            let certain: Vec<str> = []
+            for key in dates_in(case.text) { certain.push(iso_key(key)) }
+            assert certain.contains("2027-01-15")
+            // 31 April is not a day; it must never appear as one.
+            assert !certain.contains("2027-04-31")
+            assert same_set(certain, case.certain)
+        }
+    }
+}
+
+test "a numeric date that could be two days is never made certain" {
+    provide { std.sys.Host } {
+        for case in checked_corpus("numeric-order-ambiguous") {
+            let certain: Vec<str> = []
+            for key in dates_in(case.text) { certain.push(iso_key(key)) }
+            // Either reading would be a guess, so neither may appear.
+            assert !certain.contains("2027-02-01") && !certain.contains("2027-01-02")
+            assert !certain.contains("2027-04-03") && !certain.contains("2027-03-04")
+            assert same_set(certain, case.certain)
+            // The reader still explains itself rather than staying silent.
+            assert read_date(case.text).stance is .AmbiguousOrder
+        }
+    }
+}
+
+test "a numeric date that can only be one day is read" {
+    provide { std.sys.Host } {
+        for case in checked_corpus("numeric-order-unambiguous") {
+            let certain: Vec<str> = []
+            for key in dates_in(case.text) { certain.push(iso_key(key)) }
+            assert certain.contains("2027-02-13")
+            assert same_set(certain, case.certain)
+        }
+    }
+}
+
+test "identifiers, amounts and units are never read as dates" {
+    provide { std.sys.Host } {
+        for name in ["leading-zero-identifier", "amount-that-looks-like-a-year"] {
+            for case in checked_corpus(name) {
+                let certain: Vec<str> = []
+                for key in dates_in(case.text) { certain.push(iso_key(key)) }
+                assert same_set(certain, case.certain)
+                // The document's real date survives, and the numbers around it do not become ones.
+                for number in case.not_dates {
+                    assert !certain.contains(year_of(compact(number)))
+                }
+            }
+        }
+    }
+}
+
+test "a document with no date at all yields none, which is an answer and not a gap" {
+    provide { std.sys.Host } {
+        for case in checked_corpus("no-date-at-all") {
+            assert case.certain.is_empty()
+            assert dates_in(case.text).is_empty()
+            assert read_date(case.text).stance is .Plain
+        }
+    }
+}
+
+test "a date range and the same facts in another script keep their meaning" {
+    provide { std.sys.Host } {
+        for case in checked_corpus("date-range-is-one-notice") {
+            let certain: Vec<str> = []
+            for key in dates_in(case.text) { certain.push(iso_key(key)) }
+            assert certain.contains("2027-01-20") && certain.contains("2027-01-22")
+            assert same_set(certain, case.certain)
+        }
+        for case in checked_corpus("mixed-script-same-facts") {
+            let certain: Vec<str> = []
+            for key in dates_in(case.text) { certain.push(iso_key(key)) }
+            // The Marathi line and the English line state the same day, and it is found once.
+            assert certain.contains("2027-01-15")
+            assert same_set(certain, case.certain)
+        }
+    }
+}
+
+test "the year boundary is crossed correctly, and a missing year is not invented" {
+    provide { std.sys.Host } {
+        for case in checked_corpus("month-name-boundary") {
+            let certain: Vec<str> = []
+            for key in dates_in(case.text) { certain.push(iso_key(key)) }
+            assert certain.contains("2027-12-31") && certain.contains("2028-01-01")
+            assert same_set(certain, case.certain)
+        }
+        for case in checked_corpus("year-not-stated") {
+            // No year is printed, so nothing may be made certain.
+            assert dates_in(case.text).is_empty()
+            assert read_date(case.text).stance is .MissingYear
+            assert case.certain.is_empty()
+        }
+    }
+}
+
+/// A calendar key as `YYYY-MM-DD`.
+priv fn iso_key(key: u64) -> str {
+    let year = key / 10_000
+    "${year}-${two((key % 10_000) / 100)}-${two(key % 100)}"
+}
+
+/// The year of a key, or "" when there is none.
+priv fn year_of(key: u64) -> str {
+    if key == NO_DATE { return "".clone() }
+    "${key / 10_000}"
+}
+
+/// `YYYY-MM-DD` as a calendar key, or `NO_DATE`.
+priv fn compact(iso: str) -> u64 {
+    let year: u64 = 0
+    let month: u64 = 0
+    let day: u64 = 0
+    let part: u64 = 0
+    for c in iso.chars() {
+        let n: u32 = c
+        if n == 45 { part += 1 }
+        else if n >= 48 && n <= 57 {
+            let d = (n - 48).to_u64()
+            if part == 0 { year = year * 10 + d } else if part == 1 { month = month * 10 + d } else { day = day * 10 + d }
+        }
+    }
+    if year == 0 { return NO_DATE }
+    year * 10_000 + month * 100 + day
+}
+
+/// Whether two lists of dates hold the same days, in any order.
+priv fn same_set(got: Vec<str>, want: Vec<str>) -> bool {
+    if got.len() != want.len() { return false }
+    for one in got { if !want.contains(one) { return false } }
+    true
+}

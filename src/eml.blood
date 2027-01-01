@@ -1,0 +1,213 @@
+namespace marrow
+
+/// RFC 5322 `.eml` draft of an approved snapshot: the UTF-8 body in base64 folded at 76 octets so
+/// no transport can mangle Devanagari or line endings, a subject that cannot smuggle extra
+/// headers (CR, LF and NUL collapse to one space; non-ASCII rides in an RFC 2047 encoded word),
+/// and no sending of any kind — this module needs no capabilities and holds no transport; the
+/// result is text the reader saves and opens in their own mail program. The approved words pass
+/// through untouched: the message is a pure function of the approved snapshot plus the stamp.
+/// Mirrors web/src/lib/exports.ts `emlFor`, except that an overlong encoded-word subject is split
+/// into several encoded words the RFC 2047 way instead of folding mid-token.
+/// One line without its top-level marker: a list marker (native `marker_len`), an ATX heading
+/// (`## `) or a Markdown quote (`>`).
+priv fn eml_unmarked(clean: str) -> str {
+    let skip = marker_len(clean)
+    if skip == 0 {
+        let hashes = std.text.skip_bytes(clean, 0, { b => b == 35 })
+        if hashes >= 1 && hashes <= 6 && std.text.matches_at(clean, hashes, " ") {
+            skip = hashes + 1
+        } else if clean.starts_with("> ") {
+            skip = 2
+        } else if clean == ">" {
+            skip = 1
+        }
+    }
+    if skip == 0 { return clean.clone() }
+    let cut = clean[skip..clean.len()].clone()
+    cut.trim()
+}
+
+/// Whether a trimmed line is a horizontal rule: three or more `-`, `_` or `*` marks, spaces
+/// between them allowed, nothing else.
+priv fn eml_hrule(clean: str) -> bool {
+    let marks: u64 = 0
+    for c in clean.chars() {
+        if c == 45 || c == 95 || c == 42 {
+            marks = marks + 1
+        } else if c != 32 {
+            return false
+        }
+    }
+    marks >= 3
+}
+
+/// The approved body as the message text: non-empty lines with their top-level markers lifted
+/// (the web `proseLines` shape), rule and fence lines dropped, CRLF-joined. The words themselves
+/// are untouched.
+priv fn eml_body_text(body: str) -> str {
+    let lines: Vec<str> = []
+    for line in body.split("\n") {
+        let clean = line.trim()
+        if clean.is_empty() { continue }
+        if eml_hrule(clean) || clean.starts_with("```") { continue }
+        lines.push(eml_unmarked(clean))
+    }
+    std.text.join(lines, "\r\n")
+}
+
+/// `raw` in standard base64, one allocation each way: the encoded length, a zero-filled buffer
+/// the encoder fills, then the written prefix as text (base64 output is ASCII, so the lossy
+/// decode never replaces).
+priv fn eml_b64(raw: [u8]) -> str {
+    let need = std.enc.base64_encoded_len(raw.len(), .Standard)
+    let buf = std.bytes.Bytes.zeroed(need)
+    let wrote = std.enc.base64_encode_into(raw, .Standard, mut buf.slice_mut(0, need))
+    buf.truncate(wrote)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// The body bytes as base64 folded at 76 octets: 57 raw bytes encode to exactly one full line of
+/// 76 characters, so full lines carry no padding and every folded line also decodes on its own;
+/// only the last line carries the padding the tail needs.
+priv fn eml_fold64(raw: [u8]) -> str {
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let take = std.num.min<u64>(57, raw.len() - at)
+        lines.push(eml_b64(raw[at..at + take]))
+        at = at + take
+    }
+    std.text.join(lines, "\r\n")
+}
+
+/// CR, LF and NUL collapse into one space, so a subject can never forge another header line.
+priv fn eml_clean_subject(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == 13 || c == 10 || c == 0 {
+            if !out.is_empty() && !out.ends_with(" ") { out.push_scalar(32) }
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.trim()
+}
+
+/// Whether every character is printable ASCII, so the value can ride raw in the header.
+priv fn eml_ascii_only(text: str) -> bool {
+    for c in text.chars() {
+        if c < 32 || c > 126 { return false }
+    }
+    true
+}
+
+/// A printable-ASCII subject longer than 76 octets folds the RFC 5322 way: the first line holds
+/// 75 octets, the continuations 74 after a space (ASCII only here, so no character is split).
+priv fn eml_fold_ascii(text: str) -> str {
+    if text.len() <= 75 { return text.clone() }
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    let take: u64 = 75
+    while at < text.len() {
+        let end = std.num.min<u64>(at + take, text.len())
+        let piece = text[at..end].clone()
+        if parts.is_empty() { parts.push(piece) } else { parts.push(" ${piece}") }
+        at = end
+        take = 74
+    }
+    std.text.join(parts, "\r\n")
+}
+
+/// The cleaned subject as RFC 2047 encoded words. The UTF-8 bytes are chunked at character
+/// boundaries — 42 bytes on the `Subject:` line, 45 on continuations — so no multi-byte
+/// character is split across two words, and every word decodes to valid UTF-8 on its own.
+/// Each chunk is base64-encoded independently, so the output is RFC 2047-compliant.
+priv fn eml_2047(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() == 0 { return "" }
+    let words: Vec<str> = []
+    let at: u64 = 0
+    let max_bytes: u64 = 42
+    while at < bytes.len() {
+        let end = std.num.min<u64>(at + max_bytes, bytes.len())
+        let safe = eml_utf8_boundary(bytes, at, end)
+        let piece = eml_b64(bytes[at..safe])
+        words.push("=?UTF-8?B?${piece}?=")
+        at = safe
+        max_bytes = 45
+    }
+    std.text.join(words, "\r\n ")
+}
+
+/// Walks back from `end` to the last position where a complete UTF-8 character starts, so a
+/// multi-byte character is never split across two encoded words. A continuation byte is
+/// 0x80–0xBF; a start byte is anything else.
+priv fn eml_utf8_boundary(bytes: [u8], from: u64, end: u64) -> u64 {
+    if end >= bytes.len() { return bytes.len() }
+    if (bytes[end] & 0xC0) != 0x80 { return end }
+    let at = end
+    while at > from && (bytes[at] & 0xC0) == 0x80 {
+        at -= 1
+    }
+    at
+}
+
+/// Zero-padded weekday name: 1970-01-01 was a Thursday, and `(days + 4) % 7` walks Sun..Sat.
+priv fn eml_weekday(days: u64) -> str {
+    match (days + 4) % 7 {
+        0 => "Sun"
+        1 => "Mon"
+        2 => "Tue"
+        3 => "Wed"
+        4 => "Thu"
+        5 => "Fri"
+        _ => "Sat"
+    }
+}
+
+priv fn eml_month(month: u64) -> str {
+    match month {
+        1 => "Jan"
+        2 => "Feb"
+        3 => "Mar"
+        4 => "Apr"
+        5 => "May"
+        6 => "Jun"
+        7 => "Jul"
+        8 => "Aug"
+        9 => "Sep"
+        10 => "Oct"
+        11 => "Nov"
+        _ => "Dec"
+    }
+}
+
+/// The RFC 5322 date for a Unix-seconds stamp in UTC, such as `Fri, 15 Jan 2027 08:00:00 +0000`.
+/// The calendar part is the civil-from-days arithmetic, so leap years and the 400-year era need
+/// no tables.
+priv fn eml_date(now_unix: u64) -> str {
+    let days = now_unix / 86_400
+    let secs = now_unix % 86_400
+    let z = days + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = era * 400 + yoe + (if month <= 2 { 1 } else { 0 })
+    "${eml_weekday(days)}, ${two(day)} ${eml_month(month)} ${year} ${two(secs / 3_600)}:${two((secs % 3_600) / 60)}:${two(secs % 60)} +0000"
+}
+
+/// The whole approved snapshot as an `.eml` draft message: CRLF headers, `Date` and `Message-ID`
+/// from the Unix-seconds stamp, and the base64 body. Nothing is sent, nowhere.
+pub fn eml_for(title: str, body: str, now_unix: u64) -> str {
+    let subject = eml_clean_subject(title)
+    let shown = if eml_ascii_only(subject) {
+        if subject.len() > 76 { eml_fold_ascii(subject) } else { subject.clone() }
+    } else {
+        eml_2047(subject)
+    }
+    "From: marrow@local\r\nSubject: ${shown}\r\nDate: ${eml_date(now_unix)}\r\nMessage-ID: <${now_unix}@marrow.local>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n${eml_fold64(std.bytes.of_str(eml_body_text(body)))}\r\n"
+}

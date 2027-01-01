@@ -1,0 +1,50 @@
+namespace marrow
+
+/// Contract checks for the CSV export: one row per dated obligation, formula guarding, and the
+/// three date stances spelled out rather than guessed. A certain date gets a machine date cell; an
+/// uncertain reading keeps its row with an empty date and says why; prose with no date token at all
+/// is not an action and is skipped.
+test "each dated obligation is one row, with commas quoted" {
+    let made = csv_for("1. 15 January 2027: Pay maintenance\n2. 20 January 2027: Lift closed, both days\n3. No date here")
+    assert made.starts_with("date,what,date_note\r\n")
+    assert made.contains("2027-01-15,15 January 2027: Pay maintenance,")
+    assert made.contains("2027-01-20,\"20 January 2027: Lift closed, both days\",")
+    assert !made.contains("No date here")
+    assert made.ends_with("\r\n")
+}
+
+test "quotes inside the action are doubled per RFC 4180" {
+    let made = csv_for("1. 3 May 2027: say \"hello\"")
+    assert made.contains("2027-05-03,\"3 May 2027: say \"\"hello\"\"\",")
+}
+
+test "a leading formula is apostrophe-guarded" {
+    // A formula with embedded quotes is both apostrophe-guarded and CSV-quoted (RFC 4180 doubles
+    // the inner quotes), so a spreadsheet cannot run it.
+    assert csv_cell("=HYPERLINK(\"http://evil.test\")") == "\"'=HYPERLINK(\"\"http://evil.test\"\")\""
+    let made = csv_for("1. 4 May 2027: note about +cmd later")
+    // A formula that isn't leading is quoted as ordinary text; no apostrophe guard applies.
+    assert !made.contains("'")
+}
+
+test "an ambiguous order keeps its row, undated, and says why" {
+    let made = csv_for("1. 01/02/2027: Ambiguous")
+    // The row is kept so nothing is silently dropped, but no date is invented for it.
+    assert made == "date,what,date_note\r\n,01/02/2027: Ambiguous,day and month could be in either order\r\n"
+    assert !made.contains("2027-02-01") && !made.contains("2027-01-02")
+}
+
+test "a missing year and an impossible day are reported, not guessed" {
+    assert csv_for("1. 5 January: Pay") == "date,what,date_note\r\n,5 January: Pay,the year is not stated\r\n"
+    assert csv_for("1. 30 February 2027: Impossible") == "date,what,date_note\r\n,30 February 2027: Impossible,that is not a day on the calendar\r\n"
+}
+
+test "Unicode content survives as UTF-8 text" {
+    let made = csv_for("1. 15 January 2027: देखभाल शुल्क भरा")
+    assert made.contains("देखभाल शुल्क भरा")
+}
+
+test "a draft with no actions at all produces no bytes" {
+    assert csv_for("Dear Secretary,\n\nThank you.") == ""
+    assert csv_for("") == ""
+}

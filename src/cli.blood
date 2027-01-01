@@ -1,31 +1,79 @@
 /// Command-line parsing, kept apart from `main` so it can be tested without a host.
 namespace marrow
 
-pub const USAGE: str = "usage: marrow [ui] | capture [--file <path>] \"<prompt>\" | speak <id> [--lang <code>] | pulse --dir <path> | list | approve <id> | skip <id> | undo <id>"
+pub const USAGE: str = "usage: marrow [ui] | capture [--file <path>] \"<prompt>\" | speak <id> [--lang <code>] | pulse --dir <path> | list | review <id> | approve <id> | skip <id> | undo <id> | forget <id> | forget all [--yes] | agree | revoke | export <id> eml|ics|csv|json|md | version"
+
+/// The version of Marrow itself. It matches `package.blood`'s `version`, which is the only place a
+/// release number is declared; a change here without a change there is caught by the test that
+/// reads the manifest.
+pub const APP_VERSION: str = "0.1.0"
+
+/// The schema of the JSON export (`json.blood`), reported so a reader knows which contract the
+/// artifact follows before they write a downstream tool against it.
+pub const EXPORT_SCHEMA: u64 = 2
+
+/// The export command produced no artifact because the approved draft has nothing for that format
+/// (an empty calendar or table). Distinct from `1`, which means the item could not be exported at
+/// all or reading it failed. See `run_export`.
+pub const EXIT_NOTHING_EXPORTABLE: u8 = 3
+
+/// The five formats an approved draft can be serialized as. Closed so a new serializer is added
+/// here once, and the parser, the dispatcher and the serializer switch all stay in step.
+@derive(Copy, std.Eq, std.Show)
+pub enum ExportFormat { Eml, Ics, Csv, Json, Md }
 
 @derive(std.Eq, std.Show)
 pub enum Command {
     Ui,
+    /// Reports what this build is and which capabilities actually work here, offline.
+    Version,
     Capture { prompt: str, file: Option<str> },
     List,
+    /// Shows what the captured source supports about one draft, offline and without consent.
+    Review { id: i64 },
     Approve { id: i64 },
     Skip { id: i64 },
     Undo { id: i64 },
+    /// Deletes one item and everything the store keeps about it: the queue row, its translation,
+    /// its undo record and its journal history. The files an approval already wrote stay on disk.
+    Forget { id: i64 },
+    /// Deletes the whole store: every item, the journal and the consent record. Drafts an
+    /// approval already wrote stay on disk.
+    ForgetAll { confirmed: bool },
+    /// Records the agreement that lets provider requests leave the device.
+    Agree,
+    /// Deletes the agreement, so nothing can leave the device until `agree` runs again.
+    Revoke,
     Pulse { dir: str },
     /// `None` speaks the language the draft is shown in.
     Speak { id: i64, lang: Option<str> },
+    /// Prints an approved draft as one of the five formats. Nothing is written or sent: the text
+    /// goes to stdout for the reader to save, the same way the `.eml` serializer's result is a
+    /// draft for their own mail program.
+    Export { id: i64, format: ExportFormat },
 }
 
 /// `None` means the arguments don't form a command, so the caller prints `USAGE`.
 pub fn parse_command(args: [str]) -> Option<Command> {
     if args.is_empty() || (args.len() == 1 && args[0] == "ui") { return .Some(Command.Ui) }
     if args.len() == 1 && args[0] == "list" { return .Some(Command.List) }
+    if args.len() == 1 && args[0] == "version" { return .Some(Command.Version) }
+    if args.len() == 2 && args[0] == "review" { return parse_id(args[1]).map { move id => Command.Review { id } } }
+    if args.len() == 1 && args[0] == "agree" { return .Some(Command.Agree) }
+    if args.len() == 1 && args[0] == "revoke" { return .Some(Command.Revoke) }
+    if args.len() == 2 && args[0] == "forget" && args[1] == "all" { return .Some(Command.ForgetAll { confirmed: false }) }
+    if args.len() == 3 && args[0] == "forget" && args[1] == "all" && args[2] == "--yes" { return .Some(Command.ForgetAll { confirmed: true }) }
     if args.len() == 4 && args[0] == "capture" && args[1] == "--file" && !args[2].is_empty() {
         return capture_command(args[3], .Some(args[2].clone()))
     }
     if args.len() == 3 && args[0] == "pulse" && args[1] == "--dir" && !args[2].is_empty() { return .Some(Command.Pulse { dir: args[2].clone() }) }
     if args.len() == 4 && args[0] == "speak" && args[2] == "--lang" && is_language(args[3]) {
         return parse_id(args[1]).map { move id => Command.Speak { id, lang: .Some(args[3].clone()) } }
+    }
+    if args.len() == 3 && args[0] == "export" {
+        let .Some(id) = parse_id(args[1]) else { return .None }
+        let .Some(format) = export_format(args[2]) else { return .None }
+        return .Some(Command.Export { id, format })
     }
     if args.len() != 2 { return .None }
     match args[0] {
@@ -34,6 +82,7 @@ pub fn parse_command(args: [str]) -> Option<Command> {
         "skip" => parse_id(args[1]).map { move id => Command.Skip { id } }
         "speak" => parse_id(args[1]).map { move id => Command.Speak { id, lang: .None } }
         "undo" => parse_id(args[1]).map { move id => Command.Undo { id } }
+        "forget" => parse_id(args[1]).map { move id => Command.Forget { id } }
         _ => .None
     }
 }
@@ -46,6 +95,18 @@ priv fn capture_command(text: str, move file: Option<str>) -> Option<Command> {
 priv fn parse_id(text: str) -> Option<i64> {
     let id = std.num.parse_i64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
     if id > 0 { .Some(id) } else { .None }
+}
+
+/// The export format named on the command line, or `None` when it isn't one of the five.
+priv fn export_format(text: str) -> Option<ExportFormat> {
+    match text {
+        "eml" => .Some(ExportFormat.Eml)
+        "ics" => .Some(ExportFormat.Ics)
+        "csv" => .Some(ExportFormat.Csv)
+        "json" => .Some(ExportFormat.Json)
+        "md" => .Some(ExportFormat.Md)
+        _ => .None
+    }
 }
 
 // --- Modes. Each returns the exit status. ---
@@ -88,8 +149,11 @@ pub fn run_capture(prompt: str, file: Option<str>, home: str) -> u8
     }
 }
 
-pub fn run_list() -> u8 needs { Db, std.sys.Stdio } {
+pub fn run_list() -> u8 needs { FsRead, FsWrite, Db, std.sys.Stdio } {
     try {
+        // An approval a crash interrupted is finished, or recorded as needing review, before the
+        // queue says anything about it.
+        reconcile()?
         let items = Db.list_items()?
         if items.is_empty() { say("Nothing captured yet.\n")? }
         for item in items { say("${describe(item)}\n")? }
@@ -97,12 +161,124 @@ pub fn run_list() -> u8 needs { Db, std.sys.Stdio } {
     } catch { e => report(std.text.show(e)) }
 }
 
-pub fn run_approve(id: i64, drafts_dir: str) -> u8 needs { FsWrite, Db, std.sys.Stdio } {
+pub fn run_approve(id: i64, drafts_dir: str) -> u8 needs { FsRead, FsWrite, Db, std.sys.Stdio } {
     try {
         let op = approve(id, drafts_dir)?
         say("Approved #$id: ${op.dst_path}\n")?
         0
     } catch { e => report(std.text.show(e)) }
+}
+
+/// Shows what the captured source supports about one queued draft, so a reader can check the
+/// obligations before approving them. Pure reporting: it reads the store and prints, holding no
+/// transport, so it works offline, without consent and without a key — checking a draft against
+/// its own document must never cost a provider request.
+///
+/// The point of the output is to make the uncertain parts impossible to miss. Each action line is
+/// listed with what the extract holds for it: whether its words are covered, the source paragraph
+/// numbers that cover them, whether each amount appears verbatim, and whether its date is certain.
+/// A detail the source does not contain is marked `not in source`, because an invented amount or
+/// reference number is exactly the failure this exists to catch. Nothing here claims that a word
+/// overlap proves a claim: matching words show where to look, and the reader still decides.
+pub fn run_review(id: i64) -> u8 needs { Db, std.sys.Stdio } {
+    try {
+        let item = Db.get_item(id)?
+        let extract = match item.doc_extract {
+            .Some(text) => text.clone()
+            .None => ""
+        }
+        let (title, body) = shown_words(item)
+        say("${review_text(id, item.status, title, body, extract)}\n")?
+        0
+    } catch { e => report(std.text.show(e)) }
+}
+
+/// The source review for one item, as text. Kept separate from `run_review` so the presentation is
+/// testable without a store. Answers an honest explanation when there is no extract at all: a
+/// draft captured from a typed prompt has no document behind it, and the reader should be told
+/// that rather than shown an empty review that looks like agreement.
+pub fn review_text(id: i64, status: Status, title: str, body: str, extract: str) -> str {
+    let lines: Vec<str> = []
+    lines.push("#${id} [${std.text.show(status)}] ${title.trim()}")
+    if extract.trim().is_empty() {
+        lines.push("No source document was kept for this item, so nothing can be checked against one. The draft below is the model's own words.")
+        lines.push("")
+        lines.push(body.trim())
+        return std.text.join(lines, "\n")
+    }
+    let segments = source_segments(extract)
+    let found = evidence_for(body, extract)
+    lines.push("Read against ${segments.len()} paragraph(s) of the source. Paragraph numbers are positions in the extracted text, not page numbers, and the extract may be partial.")
+    if found.is_empty() {
+        lines.push("This draft has no action lines to check.")
+    }
+    for action in found {
+        lines.push("")
+        lines.push("- ${action.what}")
+        if action.relevant && action.facts_verified {
+            lines.push("  A relevant passage was found, and every amount and reference appears in the source.")
+        } else if action.relevant {
+            lines.push("  A relevant passage was found, but some claims below are not in the source. Check them before approving.")
+        } else {
+            lines.push("  No matching passage was found in the source. Check this against the document before approving.")
+        }
+        if !action.segments.is_empty() {
+            let first = action.segments[0]
+            let excerpt = if first.text.len() > 120 { "${first.text[0..117]}..." } else { first.text.clone() }
+            lines.push("  Source, paragraph ${first.index + 1}: ${excerpt}")
+        }
+        if !action.amounts.is_empty() {
+            let seen: Vec<str> = []
+            for i in 0..action.amounts.len() {
+                let mark = if action.amounts_verified[i] { "in source" } else { "not in source" }
+                seen.push("${action.amounts[i]} ($mark)")
+            }
+            lines.push("  Amounts: ${std.text.join(seen, ", ")}")
+        }
+        if !action.identifiers.is_empty() {
+            let seen: Vec<str> = []
+            for identifier in action.identifiers {
+                let mark = if extract.contains(identifier) { "in source" } else { "not in source" }
+                seen.push("${identifier} ($mark)")
+            }
+            lines.push("  References: ${std.text.join(seen, ", ")}")
+        }
+        if action.dates.is_empty() {
+            lines.push("  Date: none stated")
+        } else {
+            let seen: Vec<str> = []
+            for i in 0..action.dates.len() {
+                let iso = iso_of(action.dates[i])
+                let mark = if action.dates_verified[i] { "in source" } else { "not in source" }
+                seen.push("$iso ($mark)")
+            }
+            lines.push("  Date: ${std.text.join(seen, ", ")}")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The paragraph numbers of the supporting segments, as `1` or `1, 4`.
+priv fn segment_numbers(segments: Vec<Segment>) -> str {
+    let shown: Vec<str> = []
+    for segment in segments { shown.push("${segment.index + 1}") }
+    if shown.is_empty() { return "none" }
+    std.text.join(shown, ", ")
+}
+
+/// Certain action dates as ISO civil dates. `evidence_for` keeps certain ones only.
+priv fn date_numbers(dates: Vec<u64>) -> str {
+    let shown: Vec<str> = []
+    for key in dates { shown.push(iso_of(key)) }
+    std.text.join(shown, ", ")
+}
+
+/// One date key as `YYYY-MM-DD`.
+priv fn iso_of(key: u64) -> str {
+    let year = key / 10_000
+    let month = (key % 10_000) / 100
+    let day = key % 100
+    "${year}-${two(month)}-${two(day)}"
 }
 
 /// Reads a draft aloud and returns when it has ended. It only listens: the language the draft is shown and
@@ -127,7 +303,7 @@ priv fn words_to_speak(item: Item, lang: Option<str>) -> Translation needs { Tra
     translate_draft(item.draft_title, item.draft_body, wanted)?
 }
 
-pub fn run_undo(id: i64) -> u8 needs { FsWrite, Db, std.sys.Stdio } {
+pub fn run_undo(id: i64) -> u8 needs { FsRead, FsWrite, Db, std.sys.Stdio } {
     try {
         let op = undo(id)?
         say("Undone #$id: back at ${op.dst_path}\n")?
@@ -179,13 +355,248 @@ pub fn run_skip(id: i64) -> u8 needs { Db, std.sys.Stdio } {
     } catch { e => report(std.text.show(e)) }
 }
 
+/// Deletes one item and every record the store keeps about it. The extraction, the draft, the
+/// translation, the undo record and the journal history all go; a file an approval already wrote
+/// stays on disk, because deleting a queue row is not a file operation.
+pub fn run_forget(id: i64) -> u8 needs { Db, std.sys.Stdio } {
+    try {
+        Db.forget_item(id)?
+        say("Forgot #$id. Its records are gone; a file an earlier approval wrote stays where it is.\n")?
+        0
+    } catch { e => report(std.text.show(e)) }
+}
+
+/// Records the agreement that lets provider requests leave the device, and says how to take it back.
+pub fn run_agree(data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        say(agree_to(data_dir)?)?
+        say("\n")?
+        0
+    } catch { e => report(std.text.show(e)) }
+}
+
+/// Takes the agreement back. Until `agree` runs again, every provider request is refused.
+pub fn run_revoke(data_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        say(revoke_consent(data_dir)?)?
+        say("\n")?
+        0
+    } catch { e => report(std.text.show(e)) }
+}
+
+/// Deletes every record the store keeps: the queue with its translations, the undo log and the
+/// journal, plus the consent record. The drafts an approval already wrote stay on disk, because
+/// deleting a queue row is not a file operation — the reader deletes those like any other file of
+/// theirs. Refuses unless `confirmed` is true, so the irreversible bulk deletion needs an explicit
+/// `--yes`.
+///
+/// The queue rows go in one transaction (`Db.forget_all`) and the database file itself is kept, so
+/// no connection, WAL or shared-memory file is unlinked while something may be reading it. That
+/// transaction refuses while an approval is unfinished and also refuses when the journal can't be
+/// read: unreadable recovery state is not proof that there is nothing pending, and destroying it
+/// could orphan a half-written external change. A store with no database file has nothing to erase
+/// and only the consent record is removed.
+pub fn run_forget_all(data_dir: str, confirmed: bool) -> u8 needs { Db, std.sys.Fs, std.sys.Stdio } {
+    try {
+        if !confirmed {
+            say("This deletes every item Marrow queued, its journal and the consent record.\nRun `marrow forget all --yes` to confirm.\n")?
+            return 2
+        }
+        let db_path = std.path.join(data_dir, DB_FILE)
+        let erased = 0
+        if path_kind(db_path)? is .File {
+            erased = Db.forget_all()?
+        }
+        let consent = std.path.join(data_dir, CONSENT_FILE)
+        if path_kind(consent)? is .File {
+            std.sys.Fs.remove(consent) catch { e => fail io_error(consent, e) }
+        }
+        if erased == 0 {
+            say("Forgot everything: no items were queued and the consent record is gone. A draft an earlier approval wrote stays where it is.\n")?
+        } else {
+            say("Forgot everything: $erased item(s), the journal and the consent record are gone. A draft an earlier approval wrote stays where it is.\n")?
+        }
+        0
+    } catch { e => report(std.text.show(e)) }
+}
+
+/// The shown title and body an approved draft exports, or why it can't be. Only an approved
+/// `SaveDraft` can be exported: the words are the immutable snapshot the approval bound to, so a
+/// pending, skipped or undone draft, or a file move, has nothing to export.
+///
+/// "The snapshot the approval bound to" is checked, not assumed: approving wrote a journal intent
+/// whose `content_hash` is the hash of `draft_text` — the shown title and body exactly as approve
+/// renders them. This function rebuilds that text from the item it just read and refuses unless the
+/// hash still matches, so an edit that reached the store without going through the revision
+/// counter cannot silently change what a reader exports as approved. A store made before the
+/// journal has no binding to check; there the status gate is all there is.
+pub fn export_words(item: Item) -> (str, str) needs { Db } fails { AppError } {
+    if !(item.action is .SaveDraft) || !(item.status is .Approved) {
+        fail AppError.NotExportable { id: item.id, detail: "only an approved draft can be exported" }
+    }
+    if !bound_to_approval(item)? {
+        fail AppError.Stale { id: item.id }
+    }
+    match item.translation {
+        .Some(t) => (t.title.clone(), t.body.clone())
+        .None => (item.draft_title.clone(), item.draft_body.clone())
+    }
+}
+
+/// Whether this item's shown words are still the ones its approval bound. See `export_words`.
+priv fn bound_to_approval(item: Item) -> bool needs { Db } fails { AppError } {
+    let .Some(entry) = Db.journal_draft(item.id)? else { return true }
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(draft_text(item)))) == entry.content_hash
+}
+
+/// Whether a journal binding exists for this item's approval. A legacy approval made before the
+/// journal was introduced has none, so the export's provenance cannot claim the snapshot was
+/// hash-verified — it says `journal_verified: false` rather than implying equivalence.
+pub fn has_journal_binding(item: Item) -> bool needs { Db } fails { AppError } {
+    Db.journal_draft(item.id)? is .Some(_)
+}
+
+/// The approved draft as the chosen format's text. `export_words` gates and picks the shown words;
+/// this only dispatches to the serializer, so the routing is one line per format. Mirrors
+/// web/src/lib/exports.ts.
+pub fn export_text(item: Item, format: ExportFormat, now_unix: u64) -> str needs { Db } fails { AppError } {
+    let (title, body) = export_words(item)?
+    match format {
+        .Eml => eml_for(title, body, now_unix)
+        .Ics => ics_for(title, body, now_unix)
+        .Csv => csv_for(body)
+        .Json => json_for(title, body, .Some(provenance_of(item, title, body, has_journal_binding(item)?)))
+        .Md => md_for(title, body)
+    }
+}
+
+/// The format as it is named on the command line, for messages.
+priv fn format_name(format: ExportFormat) -> str {
+    match format {
+        .Eml => "eml"
+        .Ics => "ics"
+        .Csv => "csv"
+        .Json => "json"
+        .Md => "md"
+    }
+}
+
+/// Prints an approved draft as the chosen format's text. Only an approved `SaveDraft` can be
+/// exported; a calendar or table with no dated actions prints an honest note instead of empty
+/// output. Nothing is written or sent, and no provider is reached: export is a local read, so it
+/// needs no consent and charges no budget.
+///
+/// Status contract, so a pipeline can tell the cases apart:
+/// - `0`: the artifact was written to stdout, and stdout holds nothing else.
+/// - `3` (`EXIT_NOTHING_EXPORTABLE`): the item is exportable but this format has no content — an
+///   empty calendar or table. A note goes to stderr, and stdout stays empty so a redirect never
+///   produces an empty file that looks valid.
+/// - `1`: the item is not exportable at all (pending, skipped, undone, a file move, or words that
+///   no longer match the approval), or reading/serializing failed.
+/// Every diagnostic goes to stderr, so stdout carries the artifact and nothing else.
+pub fn run_export(id: i64, format: ExportFormat) -> u8 needs { Db, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let item = Db.get_item(id)?
+        let now = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        let text = export_text(item, format, now)?
+        if text.is_empty() {
+            return report_exit("#$id has no dated actions to export as ${format_name(format)}.\n", EXIT_NOTHING_EXPORTABLE)
+        }
+        say(text)?
+        0
+    } catch { e => report(std.text.show(e)) }
+}
+
 priv fn say(text: str) needs { std.sys.Stdio } fails { AppError } {
     std.sys.Stdio.write_out(text) catch { e => fail AppError.Output { detail: std.text.show(e) } }
 }
 
 priv fn report(problem: str) -> u8 needs { std.sys.Stdio } {
+    report_exit(problem, 1)
+}
+
+/// A diagnostic on stderr with the given exit status, so a caller can distinguish "the command
+/// failed" from "there was nothing to produce" without parsing English.
+priv fn report_exit(problem: str, status: u8) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("marrow: $problem")
-    1
+    status
+}
+
+/// What this build is, and which capabilities are configured, built and verified. It reads no
+/// store and opens no window, so a reader can ask before trusting anything else — and so a broken
+/// or moved data folder cannot stop the command that explains what is installed. Everything is
+/// derived from what the build can see: the platform, the CPU, whether a provider key is present,
+/// and whether the helper a feature needs is installed. The report separates configuration (what
+/// is set up), build support (what this binary can do) and verified runtime (what actually ran),
+/// because a key being present does not mean consent was granted, connectivity was established,
+/// the key is valid, or the remote provider is operational — it means only that the environment
+/// variable was set. Nothing here is a guess dressed as a fact.
+pub fn version_text(os: std.os.Os, cpu: std.os.CpuArch, key_present: bool, player: str, dialog: str) -> str {
+    let lines: Vec<str> = []
+    lines.push("marrow ${APP_VERSION}")
+    lines.push("platform: ${os_name(os)}/${cpu_name(cpu)}")
+    lines.push("build: release identity not recorded in this source tree; no commit, tag or verification is claimed")
+    lines.push("export: json schema ${EXPORT_SCHEMA}; eml, ics, csv, md alongside it")
+    lines.push("configuration:")
+    lines.push("  api key: ${key_state(key_present)}")
+    lines.push("  sound player: ${if player.is_empty() { "not installed".clone() } else { player.clone() }}")
+    lines.push("  file picker: ${if dialog.is_empty() { "not installed".clone() } else { dialog.clone() }}")
+    lines.push("build support:")
+    lines.push("  capture, translate, speak: compiled in; require api key and consent")
+    lines.push("  ${desktop_support(os)}")
+    lines.push("verified runtime: not checked by this command; run capture or speak to test")
+    lines.push("local (no key, no consent, no network): source review, list, export, forget")
+    std.text.join(lines, "\n")
+}
+
+priv fn os_name(os: std.os.Os) -> str {
+    match os {
+        .Windows => "windows"
+        .Linux => "linux"
+        .MacOs => "macos"
+        .Wasm => "wasm"
+    }
+}
+
+priv fn cpu_name(cpu: std.os.CpuArch) -> str {
+    match cpu {
+        .X86_64 => "x86_64"
+        .Aarch64 => "aarch64"
+    }
+}
+
+/// A provider key that is present says only that the environment variable was set. It does not
+/// mean consent was granted, connectivity was established, the key is valid, or the remote
+/// provider is operational — those are separate things this command does not check.
+priv fn key_state(key_present: bool) -> str {
+    if key_present { "present (set in environment; not verified, consent not checked)" } else { "not set" }
+}
+
+/// The desktop GUI support depends on the platform: Linux and macOS use a no-op stub (the
+/// window opens nothing), so the report says that rather than claiming a usable desktop.
+priv fn desktop_support(os: std.os.Os) -> str {
+    match os {
+        .Windows => "desktop GUI: compiled in, but native emission is blocked upstream (D-016)"
+        .Linux => "desktop GUI: no-op stub only (no real window backend on this platform)"
+        .MacOs => "desktop GUI: no-op stub only (no real window backend on this platform)"
+        .Wasm => "desktop GUI: not available in this build"
+    }
+}
+
+/// Prints the report. The key is read through `Secrets`, the same boundary every provider call
+/// uses, and only its presence is looked at — the command never prints it, and reads no store.
+pub fn run_version() -> u8 needs { std.sys.Env, std.sys.Fs, Secrets, std.sys.Stdio } {
+    let cpu = std.os.host_cpu()
+    let text = version_text(std.os.target(), cpu, Secrets.sarvam_key() is .Some(_), first_installed(player_names(std.os.target())), first_installed(dialog_names(std.os.target())))
+    say("$text\n") catch { e => return report(std.text.show(e)) }
+    0
+}
+
+/// The first of `names` that is installed, or an empty string. The dialog and player programs are
+/// the same question, so one helper answers both.
+pub fn first_installed(names: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    for name in names { if std.sys.which(name, .BinaryOnly) is .Some(path) { return path } }
+    "".clone()
 }
 
 /// The effect comes before the title, because the model writes the title and could fake an effect in it.

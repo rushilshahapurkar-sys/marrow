@@ -106,13 +106,21 @@ priv fn check_finished(reason: Option<str>) fails { AppError } {
     if reason is .Some(r) && r != "stop" { fail AppError.Incomplete { finish_reason: r.clone() } }
 }
 
+/// A non-streaming reply is finished only when the provider says so. A missing marker is as
+/// unfinished as a length cap; the streaming chunks above may omit it mid-stream, the `[DONE]`
+/// guard closes the stream.
+priv fn require_finished(reason: Option<str>) fails { AppError } {
+    let .Some(r) = reason else { fail AppError.Incomplete { finish_reason: "missing" } }
+    if r != "stop" { fail AppError.Incomplete { finish_reason: r.clone() } }
+}
+
 /// Reads the text out of a non-streaming reply.
 pub fn decode_reply(text: str) -> str fails { AppError } {
     let reply = std.json.decode<Reply>(text) catch {
         e => fail AppError.BadReply { detail: std.text.show(e) }
     }
     if reply.choices.is_empty() { fail AppError.BadReply { detail: "no choices" } }
-    check_finished(reply.choices[0].finish_reason)?
+    require_finished(reply.choices[0].finish_reason)?
     let content = trim_leading_blank_lines(reply.choices[0].message.content ?? "")
     if content.is_empty() { fail AppError.BadReply { detail: "empty reply" } }
     content.to_owned()
@@ -163,7 +171,7 @@ pub fn StreamText.finish(s: StreamText) -> str fails { AppError } {
 // --- Live provider ---
 
 pub layer SarvamLive(key: str): SarvamApi
-    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, Consent, Budget }
 {
     fn complete(body: str) -> str fails { AppError } { decode_reply(send_for_text(json_post(key, CHAT_URL, body)?)?)? }
     fn stream(body: str, preview: std.sync.Sink<str>) -> str fails { AppError } {
@@ -191,8 +199,25 @@ priv fn with_key(move req: http.ClientRequest, key: str) -> http.ClientRequest f
     }
 }
 
-priv fn json_post(key: str, url: str, body: str) -> http.ClientRequest fails { AppError } {
-    with_key(http.ClientRequest.post(url).with_json_body(body), key)?
+priv fn json_post(key: str, url: str, body: str) -> http.ClientRequest needs { Consent, Budget } fails { AppError } {
+    require_consent()?
+    charge_text(body.len())?
+    with_key(http.ClientRequest.post(allowed(url))?.with_json_body(body), key)?
+}
+
+/// The one host and scheme Marrow's clients may talk to. Every request built through here is
+/// checked against it, so a mistyped or injected URL fails before it is sent.
+pub fn allowed(url: str) -> str fails { AppError } {
+    if url.starts_with("https://api.sarvam.ai/") { return url.clone() }
+    fail AppError.Transport { detail: "provider host not allowed" }
+}
+
+/// A signed link the Saaras batch API returned: the API generated it, so the host is trusted even
+/// though it is not `api.sarvam.ai`. Only requires HTTPS, since the link carries its own permission
+/// and the API key is never sent to it.
+pub fn allowed_signed(url: str) -> str fails { AppError } {
+    if url.starts_with("https://") { return url.clone() }
+    fail AppError.Transport { detail: "signed link must use HTTPS" }
 }
 
 /// Sends `req` and returns the body of a 2xx reply; any other status is a typed failure.
@@ -201,7 +226,7 @@ priv fn send_for_text(req: http.ClientRequest) -> str needs { http.Client } fail
 }
 
 priv fn stream_chat(key: str, body: str, preview: std.sync.Sink<str>) -> str
-    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AppError }
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, Consent, Budget } fails { AppError }
 {
     let req = json_post(key, CHAT_URL, body)?.with_timeout(http.ClientTimeout.streaming())
     let s = http.HttpStream.open(req, http.StreamConfig.default()) catch { e => fail client_error(move e) }

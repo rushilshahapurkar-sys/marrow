@@ -5,8 +5,8 @@ import { draftFileName } from "@/lib/text";
 import { ArchiveIcon, DownloadIcon, FileIcon, PlusIcon } from "./icons";
 import { isOpen, markdown, shown, type Item, type Marrow } from "./useMarrow";
 
-export function save(name: string, text: string) {
-  const url = URL.createObjectURL(new Blob([text], { type: "text/markdown" }));
+export function save(name: string, text: string, mime = "text/markdown") {
+  const url = URL.createObjectURL(new Blob([text], { type: mime }));
   Object.assign(document.createElement("a"), { href: url, download: name }).click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

@@ -2,7 +2,7 @@
 namespace marrow
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
         let .Some(command) = parse_command(std.os.args()) else {
             std.sys.Stdio.eprintln(USAGE)
             return 2
@@ -15,14 +15,36 @@ pub fn main() -> u8 {
         }
         let app_data = std.sys.Env.var(data_variable(os)) ?? ""
         let data_dir = slashed(os, std.sys.Env.var("MARROW_HOME") ?? default_data_dir(os, home, app_data))
-        provide { DbLive(std.path.join(data_dir, "marrow.db")) } {
+        provide { EnvSecrets("SARVAM_API_KEY") } {
+            provide { DbLive(std.path.join(data_dir, DB_FILE)) } {
+            let consent = std.path.join(data_dir, CONSENT_FILE)
             match command {
                 .Ui => {
-                    let key = std.sys.Env.var("SARVAM_API_KEY") ?? ""
+                    // On Linux without a display, say what to use instead before checking the key,
+                    // so a headless machine gets the web-app pointer, not a key complaint.
+                    if os is .Linux {
+                        let display = std.sys.Env.var("DISPLAY")
+                        if display is .None {
+                            std.sys.Stdio.eprintln(NO_WINDOW)
+                            return 2
+                        }
+                        let .Some(d) = display else {
+                            std.sys.Stdio.eprintln(NO_WINDOW)
+                            return 2
+                        }
+                        if d == "" {
+                            std.sys.Stdio.eprintln(NO_WINDOW)
+                            return 2
+                        }
+                    }
+                    let .Some(key) = Secrets.sarvam_key() else {
+                        std.sys.Stdio.eprintln("SARVAM_API_KEY is not set")
+                        return 2
+                    }
                     let pulse_dir = std.sys.Env.var("MARROW_PULSE_DIR") ?? "~/Downloads"
-                    let settings = Settings { home: home.clone(), data_dir: data_dir.clone(), has_key: !key.is_empty(), pulse_dir }
+                    let settings = Settings { home: home.clone(), data_dir: data_dir.clone(), has_key: true, pulse_dir }
                     provide { ui.WindowHost, ui.desktop.Host.Live, FileDialogLive(first_installed(dialog_names(os))), http.ClientFetch(http.ClientFetchConfig.default()), FsReadLive(home), FsWriteLive(home, data_dir) } {
-                        provide { SarvamLive(key), DocAiLive(key), SaarasLive(key), TokenFactoryLive(key, fast_model()), PrismLive(key), TranslateLive(key), BulbulLive(key), PlayerLive(data_dir, player_program(os)) } {
+                        provide { ConsentLive(consent), FixedBudget(SESSION_CALLS, SESSION_UNITS), SarvamLive(key), DocAiLive(key), SaarasLive(key), TokenFactoryLive(key, fast_model()), PrismLive(key), TranslateLive(key), BulbulLive(key), PlayerLive(data_dir, player_program(os)) } {
                             let code = run_window(move settings)
                             if code == OPEN_FAILED && !(os is .MacOs) { std.sys.Stdio.eprintln(NO_WINDOW) }
                             code
@@ -30,8 +52,7 @@ pub fn main() -> u8 {
                     }
                 }
                 .Capture { prompt, file } => {
-                    let key = std.sys.Env.var("SARVAM_API_KEY") ?? ""
-                    if key.is_empty() {
+                    let .Some(key) = Secrets.sarvam_key() else {
                         std.sys.Stdio.eprintln("SARVAM_API_KEY is not set")
                         return 2
                     }
@@ -45,12 +66,11 @@ pub fn main() -> u8 {
                         })
                     }
                     provide { http.ClientFetch(http.ClientFetchConfig.default()) } {
-                        provide { SarvamLive(key), DocAiLive(key), SaarasLive(key), TokenFactoryLive(key, fast_model()), FsReadLive(home) } { run_capture(prompt, document, home) }
+                        provide { ConsentLive(consent), FixedBudget(RUN_CALLS, RUN_UNITS), SarvamLive(key), DocAiLive(key), SaarasLive(key), TokenFactoryLive(key, fast_model()), FsReadLive(home) } { run_capture(prompt, document, home) }
                     }
                 }
                 .Pulse { dir } => {
-                    let key = std.sys.Env.var("SARVAM_API_KEY") ?? ""
-                    if key.is_empty() {
+                    let .Some(key) = Secrets.sarvam_key() else {
                         std.sys.Stdio.eprintln("SARVAM_API_KEY is not set")
                         return 2
                     }
@@ -61,23 +81,30 @@ pub fn main() -> u8 {
                         }
                     }
                     provide { http.ClientFetch(http.ClientFetchConfig.default()), FsReadLive(home), FsWriteLive(home, data_dir) } {
-                        provide { SarvamLive(key), DocAiLive(key), SaarasLive(key), TokenFactoryLive(key, fast_model()), PrismLive(key) } { run_pulse(watched, home) }
+                        provide { ConsentLive(consent), FixedBudget(RUN_CALLS, RUN_UNITS), SarvamLive(key), DocAiLive(key), SaarasLive(key), TokenFactoryLive(key, fast_model()), PrismLive(key) } { run_pulse(watched, home) }
                     }
                 }
                 .Speak { id, lang } => {
-                    let key = std.sys.Env.var("SARVAM_API_KEY") ?? ""
-                    if key.is_empty() {
+                    let .Some(key) = Secrets.sarvam_key() else {
                         std.sys.Stdio.eprintln("SARVAM_API_KEY is not set")
                         return 2
                     }
                     provide { http.ClientFetch(http.ClientFetchConfig.default()), PlayerLive(data_dir, player_program(os)) } {
-                        provide { TranslateLive(key), BulbulLive(key) } { run_speak(id, lang) }
+                        provide { ConsentLive(consent), FixedBudget(RUN_CALLS, RUN_UNITS), TranslateLive(key), BulbulLive(key) } { run_speak(id, lang) }
                     }
                 }
-                .List => run_list()
-                .Undo { id } => provide { FsWriteLive(home, data_dir) } { run_undo(id) }
-                .Approve { id } => provide { FsWriteLive(home, data_dir) } { run_approve(id, std.path.join(data_dir, "drafts")) }
+                .List => provide { FsReadLive(home), FsWriteLive(home, data_dir) } { run_list() }
+                .Version => run_version()
+                .Undo { id } => provide { FsReadLive(home), FsWriteLive(home, data_dir) } { run_undo(id) }
+                .Approve { id } => provide { FsReadLive(home), FsWriteLive(home, data_dir) } { run_approve(id, std.path.join(data_dir, "drafts")) }
+                .Review { id } => run_review(id)
                 .Skip { id } => run_skip(id)
+                .Forget { id } => run_forget(id)
+                .Agree => run_agree(data_dir)
+                .Revoke => run_revoke(data_dir)
+                .ForgetAll { confirmed } => run_forget_all(data_dir, confirmed)
+                .Export { id, format } => run_export(id, format)
+                }
             }
         }
     }
@@ -90,10 +117,4 @@ priv fn fast_model() -> str needs { std.sys.Env } {
 
 priv fn player_program(os: std.os.Os) -> str needs { std.sys.Env, std.sys.Fs } {
     if os is .MacOs { AFPLAY.clone() } else { first_installed(player_names(os)) }
-}
-
-/// The full path of the first of `names` on `PATH`, or "" when there is none.
-priv fn first_installed(names: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
-    for name in names { if std.sys.which(name, .BinaryOnly) is .Some(path) { return path } }
-    ""
 }

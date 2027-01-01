@@ -1,9 +1,8 @@
-# Builds and tests Marrow on macOS and Linux with the pinned Blood 0.0.20.
+# Builds and tests Marrow on macOS, Linux and Windows with the pinned Blood 0.0.28.
 #
-# There is no Windows job. Blood 0.0.20 published archives for macOS arm64, Linux x86-64 and Linux arm64
-# only. Windows support is experimental, and the compiler has to be built from source in several stages
-# (docs/windows-bootstrap.md in the Blood repo). Add windows-latest here once the pinned version has a
-# Windows archive.
+# Blood 0.0.28 published archives for macOS arm64, Linux x86-64, Linux arm64 and Windows x86-64.
+# The package.lock pins its dependencies to v0.0.28 tags, so every job installs the same compiler
+# vintage — an earlier 0.0.20 install could not materialize the 0.0.28 lock's provenance receipts.
 name: CI
 on:
   push:
@@ -33,14 +32,16 @@ jobs:
           echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
 
       # The installer checks the archive against the release's SHA-256 list before unpacking it.
-      - name: Install Blood 0.0.20
+      - name: Install Blood 0.0.28
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.20/tools/install/install.sh -o "$RUNNER_TEMP/install-blood.sh"
-          sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.20
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.28
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      # The provenance receipts in package.lock must be materialized before any check can run.
+      - run: blood pkg fetch
       - run: blood check
       - run: blood test
       - run: bash tools/check-sandbox.sh
@@ -63,3 +64,66 @@ jobs:
           cat "$RUNNER_TEMP/ui.txt"
           test "$code" -eq 2
           grep -q marrow-rushil.vercel.app "$RUNNER_TEMP/ui.txt"
+
+  # The web preview: its own lockfile, its own suite. Node 24 is what the README documents.
+  web:
+    name: Web — install, test, check, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - run: npm ci
+      - run: npm test
+      - run: npx tsc --noEmit
+      - run: npm run build
+
+  # Windows runs the compiler natively (0.0.28 ships a windows-x86_64 archive), so the typecheck
+  # and the VM-engine tests run there. Native emission of the app is blocked upstream on Windows:
+  # Blood's emission scan refuses the desktop C layer because clang's own bundled intrin headers
+  # contain GCC-style asm on MSVC targets (docs/contribution/decisions.md D-016). The desktop uses
+  # a no-op stub on Linux and macOS, which is why those jobs run the full native suite.
+  windows:
+    name: Windows — blood check and VM tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the pinned Blood compiler
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip" -OutFile blood.zip
+          $expected = "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b"
+          $actual = (Get-FileHash blood.zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) { throw "checksum mismatch: $actual" }
+          Expand-Archive blood.zip -DestinationPath "$env:RUNNER_TEMP\blood"
+          Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\blood\bin"
+
+      - run: blood pkg fetch
+      - run: blood check
+
+      - name: VM-engine tests
+        shell: pwsh
+        run: |
+          # `blood test --engine vm` exits non-zero while any test is refused (host-effect tests are
+          # refused by design on Windows, D-016), so stderr and the exit code must not fail the
+          # step; the summary line below is the real verdict.
+          $ErrorActionPreference = 'Continue'
+          $vm = blood test --engine vm 2>&1 | Tee-Object -Variable vmLines
+          $vmLines | ForEach-Object { $_ }
+          $match = ($vm | Select-String "executed=(\d+) passed=(\d+) failed=(\d+)").Matches | Select-Object -Last 1
+          if ($null -eq $match) { throw "could not find the VM test summary line" }
+          if ($match.Groups[1].Value -eq "0") { throw "no meaningful tests executed on the VM" }
+          if ($match.Groups[3].Value -ne "0") { throw "$($match.Groups[3].Value) test(s) failed" }
+          Write-Host "No failures. Refusals are expected while native emission is blocked upstream (D-016); the full suite runs in the Ubuntu and macOS jobs."
+          exit 0

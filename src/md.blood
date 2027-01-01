@@ -1,0 +1,25 @@
+namespace marrow
+
+/// Approved-draft Markdown serialization: the exact approved words under one canonical heading.
+/// Mirrors web/src/lib/exports.ts — the approved snapshot is never re-drafted or regenerated.
+/// The approved draft as a Markdown file: the title as the single top heading, then the body as
+/// approved, with its trailing whitespace folded. Nothing in the words is rewritten, so what was
+/// approved is what ships. A line whose date could not be read certainly is followed by one
+/// italic note saying why, so a reader saving this file is never left believing a guessed or
+/// ambiguous date is settled; a line with no date token at all gets no note.
+pub fn md_for(title: str, body: str) -> str {
+    let clean_title = title.trim()
+    let clean_body = body.trim()
+    if clean_body.is_empty() { return "# ${clean_title}\n" }
+    let out: Vec<str> = []
+    for line in clean_body.split("\n") {
+        out.push(line.clone())
+        let text = line.trim()
+        let skip = marker_len(text)
+        if skip == 0 { continue }
+        let read = read_date(text[skip..text.len()])
+        if read.stance is .Plain || read_is_certain(read) { continue }
+        out.push("   _Date not certain: ${stance_note(read.stance)}._")
+    }
+    "# ${clean_title}\n\n${std.text.join(out, "\n")}\n"
+}

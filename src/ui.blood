@@ -84,7 +84,7 @@ pub const OPEN_FAILED: u8 = 2
 
 /// `ui.app.run` with a smallest window size, which it has no argument for.
 priv fn show_window(mut state: State, jobs: std.sync.Channel<Work>, events: std.sync.Channel<JobEvent>, stops: std.sync.Channel<()>) -> u8
-    needs { FsWrite, Db, std.sys.Clock, ui.WindowHost, ui.desktop.Host, FileDialog }
+    needs { FsRead, FsWrite, Db, std.sys.Clock, ui.WindowHost, ui.desktop.Host, FileDialog }
 {
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
@@ -94,8 +94,8 @@ priv fn show_window(mut state: State, jobs: std.sync.Channel<Work>, events: std.
         { s, mut shell =>
             shell.window_with(ui.app.MAIN, "Marrow", ui.app.WindowSpec {
                 kind: .Standard {
-                    initial_size: ui.app.Size.new(WINDOW_W, WINDOW_H)
-                    min: .Some(ui.app.Size.new(WINDOW_MIN_W, WINDOW_MIN_H))
+                    initial_size: ui.Size.new(WINDOW_W, WINDOW_H)
+                    min: .Some(ui.Size.new(WINDOW_MIN_W, WINDOW_MIN_H))
                 }
                 motion: .Instant
             })

@@ -77,3 +77,39 @@ test "the picker takes the printed path, treats a cancel as no file, and says wh
         }
     }
 }
+
+test "spaces and Unicode in a path are carried, not mangled or refused" {
+    // A flat named "B-404" in a folder called "मराठी नोटीस" must be movable, and its name must
+    // survive the normalization that checks containment.
+    for case in [
+        (std.os.Os.Windows, "C:/Users/me/मराठी नोटीस/B-404.pdf", "C:/Users/me"),
+        (.Linux, "/home/me/मराठी नोटीस/B-404.pdf", "/home/me"),
+        (std.os.Os.Windows, "C:/Users/me/My Bills/January 2027.pdf", "C:/Users/me"),
+        (.Linux, "/home/me/My Bills/January 2027.pdf", "/home/me"),
+    ] {
+        assert is_movable_on(case.0, case.1, case.2)
+    }
+}
+
+test "on Linux a file can't leave the home folder or reach a protected directory" {
+    let home = "/home/me"
+    for path in [
+        "/home/me/Documents/bill.pdf",
+        "/home/me/Downloads/circular.pdf",
+        "/home/me/मराची नोटीस/circular.pdf",
+    ] {
+        assert is_movable_on(.Linux, path, home)
+    }
+    for path in [
+        "/home/you/bill.pdf",
+        "/home/me/../you/bill.pdf",
+        "/etc/passwd",
+        "/tmp/secret.pdf",
+        "/home/me/.ssh/id_rsa",
+        "/home/me/.config/marrow/consent.json",
+        "/home/me/.cache/marrow/data.db",
+        "/home/me/Documents/.hidden",
+    ] {
+        assert !is_movable_on(.Linux, path, home)
+    }
+}

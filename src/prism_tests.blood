@@ -17,6 +17,13 @@ test "only a sure chore that asks for nothing runs unasked" {
     assert gate(Verdict { chore: 0.02, ignore: 0.96, matters: 0.5, ..v }) == Route.Review
 }
 
+test "odds that do not add up to one are not a distribution and never move a file" {
+    let v = Verdict { chore: 0.96, review: 0.02, ignore: 0.02, matters: 0.04 }
+    assert gate(Verdict { chore: 0.99, review: 0.99, ignore: 0.99, ..v }) == Route.Review
+    assert gate(Verdict { chore: 0.6, review: 0.4, ignore: 0.0, ..v }) == Route.Review
+    assert gate(Verdict { chore: 0.91, review: 0.09, ignore: 0.0, ..v }) == Route.Auto
+}
+
 test "a Prism reply is read by option name, and nonsense is refused" {
     provide { PrismMock(odds_reply("0.96", "0.03", "0.01", "0.04")) } {
         let v = Prism.triage(FileFacts { file_name: "a.zip", kind: "Archives", size_bytes: 1, text: "" })?

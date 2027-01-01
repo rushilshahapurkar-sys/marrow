@@ -1,0 +1,120 @@
+namespace marrow
+
+/// Contract checks for the `.eml` draft serializer. Every test parses the generated message back
+/// — headers split on CRLF, the base64 body and any RFC 2047 subject decoded independently of the
+/// encoder — so the artifact is read the way a mail program would read it.
+/// Strips the headers, joins the folded base64 lines and decodes them, independent of the
+/// encoder's alphabet handling.
+priv fn eml_decode_body(message: str) -> str {
+    let at = message.find("\r\n\r\n") catch { std.NotFound {} => 0 }
+    let rest = message[at + 4..message.len()].clone()
+    let b64 = std.text.join(rest.split("\r\n"), "")
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) catch { _ => Vec.new<u8>() }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Decodes the Subject header's value back to plain text: folded ASCII as-is, each RFC 2047
+/// encoded word base64-decoded independently and the decoded bytes concatenated, so padding
+/// in one word never corrupts the next.
+priv fn eml_decode_subject(message: str) -> str {
+    let at = message.find("\r\n\r\n") catch { std.NotFound {} => 0 }
+    let head = message[0..at].clone()
+    let value: Vec<str> = []
+    for line in head.split("\r\n") {
+        if line.starts_with("Subject: ") {
+            value.push(line[9..line.len()].clone())
+        } else if line.starts_with(" ") && !value.is_empty() {
+            value.push(line[1..line.len()].clone())
+        }
+    }
+    let joined = std.text.join(value, "")
+    if !joined.starts_with("=?UTF-8?B?") { return joined }
+    let raw: Vec<u8> = []
+    for word in joined.split("=?UTF-8?B?") {
+        if word.is_empty() { continue }
+        let end = word.find("?=") catch { _ => continue }
+        let b64 = word[0..end].clone()
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard) catch { _ => continue }
+        for b in decoded { raw.push(b) }
+    }
+    std.text.from_utf8_lossy(raw)
+}
+
+test "the draft is a whole RFC 5322 message with the expected headers" {
+    let made = eml_for("Circular", "1. 3 May 2027: Pay", 0)
+    assert made == "From: marrow@local\r\nSubject: Circular\r\nDate: Thu, 01 Jan 1970 00:00:00 +0000\r\nMessage-ID: <0@marrow.local>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\nMyBNYXkgMjAyNzogUGF5\r\n"
+}
+
+test "the body decodes back to the approved words, markers lifted, CRLF-joined" {
+    let made = eml_for("Circular", "1. 15 January 2027: Pay maintenance\n\nSee the office.\n> quote kept as a line", 0)
+    let body = eml_decode_body(made)
+    assert body == "15 January 2027: Pay maintenance\r\nSee the office.\r\nquote kept as a line"
+    // Devanagari survives the encoding byte for byte.
+    let made = eml_for("Circular", "1. 15 जानेवारी 2027: देखभाल शुल्क भरा", 0)
+    assert eml_decode_body(made) == "15 जानेवारी 2027: देखभाल शुल्क भरा"
+}
+
+test "a long body folds at 76 octets and every folded line decodes on its own" {
+    let made = eml_for("Long", "1. 3 May 2027: ${"word ".repeat(39)}end", 0)
+    let at = made.find("\r\n\r\n") catch { std.NotFound {} => 0 }
+    let rest = made[at + 4..made.len()].clone()
+    let lines = rest.split("\r\n")
+    assert lines.len() >= 4
+    for line in lines {
+        if line.is_empty() { continue }
+        assert line.len() <= 76
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(line), .Standard) catch { _ => Vec.new<u8>() }
+        assert !raw.is_empty()
+    }
+    let body = eml_decode_body(made)
+    assert body.starts_with("3 May 2027: word word word")
+    assert body.ends_with("word end")
+}
+
+test "a non-ASCII subject rides as an RFC 2047 encoded word and decodes back" {
+    let made = eml_for("किराया reminder", "1. 3 May 2027: x", 0)
+    assert made.contains("Subject: =?UTF-8?B?")
+    assert eml_decode_subject(made) == "किराया reminder"
+}
+
+test "an overlong encoded-word subject splits into decodable words, not mid-token" {
+    let made = eml_for("किराया 15 जानेवारी 2027: देखभाल शुल्क भरा जमा", "1. 3 May 2027: x", 0)
+    let at = made.find("\r\n\r\n") catch { std.NotFound {} => 0 }
+    let head = made[0..at].clone()
+    let words: u64 = 0
+    let payload: u64 = 0
+    for line in head.split("\r\n") {
+        if !line.contains("=?UTF-8?B?") { continue }
+        words = words + 1
+        payload = payload + line.replace(" ", "").replace("=?UTF-8?B?", "").replace("?=", "").len()
+    }
+    assert words >= 2
+    // Each encoded word's payload is a multiple of four, so it also decodes alone.
+    assert payload % 4 == 0
+    assert eml_decode_subject(made) == "किराया 15 जानेवारी 2027: देखभाल शुल्क भरा जमा"
+}
+
+test "a long ASCII subject folds with a continuation space and reads back whole" {
+    let made = eml_for("A very long subject about the society maintenance bill and the lift repair in building B, wing two", "1. 3 May 2027: x", 0)
+    assert made.contains("\r\n ")
+    assert eml_decode_subject(made) == "A very long subject about the society maintenance bill and the lift repair in building B, wing two"
+}
+
+test "CR, LF and NUL in the title cannot forge a second header" {
+    let made = eml_for("Pay\r\nBcc: victim@example.test\r\nX-Extra: 1\nFrom: forged@evil.test", "1. 3 May 2027: x", 0)
+    let subjects: u64 = 0
+    let others: u64 = 0
+    for line in made.split("\r\n") {
+        if line.starts_with("Subject:") { subjects = subjects + 1 }
+        if line.starts_with("Bcc:") || line.starts_with("X-Extra:") || line.starts_with("From: forged") { others = others + 1 }
+    }
+    assert subjects == 1
+    assert others == 0
+    assert eml_decode_subject(made) == "Pay Bcc: victim@example.test X-Extra: 1 From: forged@evil.test"
+}
+
+test "the date is the RFC 5322 spelling across leap years and the epoch" {
+    assert eml_for("T", "1. 3 May 2027: x", 1_709_164_800).contains("Date: Thu, 29 Feb 2024 00:00:00 +0000")
+    assert eml_for("T", "1. 3 May 2027: x", 1_798_761_600).contains("Date: Fri, 01 Jan 2027 00:00:00 +0000")
+    assert eml_for("T", "1. 3 May 2027: x", 1_800_000_000).contains("Date: Fri, 15 Jan 2027 08:00:00 +0000")
+}

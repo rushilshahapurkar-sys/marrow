@@ -79,12 +79,31 @@ void main() {
 const MAX_PIXELS = 1920 * 1080 * 2;
 /** Where the drift starts, in milliseconds. At this point the arc is at its cleanest. */
 const START_FRAME = 30_000;
+/** The same arc standing still, for browsers without WebGL: the ramps of the shader, as a gradient. */
+const STILL_ARC = "radial-gradient(130% 170% at 100% 55%, #f2968a 0%, #d9383a 9%, #4a0e12 32%, #0c0a0a 62%)";
+
+/** Whether this browser can run the shader at all. WebGL can be absent, blocked or refused. */
+let canShader: boolean | undefined;
+function webglAvailable(): boolean {
+  if (canShader === undefined) {
+    try {
+      canShader = typeof document !== "undefined" && !!document.createElement("canvas").getContext("webgl2");
+    } catch {
+      canShader = false;
+    }
+  }
+  return canShader;
+}
 
 export type Arc = { center: [number, number]; radius: number; width: number; silk?: number };
 
 /** Lengths are in heights of the box. The centre is measured from the bottom right corner. */
 export function Light({ center, radius, width, silk = 0.6, speed = 0, className = "" }: Arc & { speed?: number; className?: string }) {
   const still = useReducedMotion();
+  if (!webglAvailable()) {
+    // The page still reads and drafts without a GPU program; the arc just stands still.
+    return <div aria-hidden="true" className={`light pointer-events-none absolute inset-0 -z-10 ${className}`} style={{ background: STILL_ARC }} />;
+  }
   return (
     <ShaderMount
       aria-hidden="true"

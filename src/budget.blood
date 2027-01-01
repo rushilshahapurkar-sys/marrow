@@ -1,0 +1,88 @@
+/// One run's allowance for provider requests, behind a typed capability read at the same
+/// boundary as consent. Units are rough work points, not money: one unit is about 1,000
+/// characters of model or translate input, and a document or recording upload is a flat weight,
+/// the way the web budget weights its capture route. A request is charged just before it is
+/// sent, so a broken loop cannot spend past the allowance; a charged request is never refunded,
+/// because it may have reached the provider even when the reply was lost; and a refused request
+/// — one the allowance wouldn't hold — is charged nothing and sends nothing. Fail-closed.
+namespace marrow
+
+pub shareable service Budget {
+    /// Charges one provider request of `units` work points, or refuses it.
+    fn charge(units: u64) fails { AppError };
+}
+
+/// What is left of an allowance, for the status line and for the tests.
+pub shareable service BudgetReadout {
+    fn calls_left() -> u64
+    fn units_left() -> u64
+}
+
+priv struct BudgetState { calls_left: u64, units_left: u64 }
+
+priv fn budget_state_new(calls: u64, units: u64) -> std.sync.Shared<std.sync.Mutex<BudgetState>> {
+    std.sync.Shared.new_mutex(BudgetState { calls_left: calls, units_left: units })
+}
+
+/// The flat weight of one document or recording upload, whatever its size.
+pub const UPLOAD_UNITS: u64 = 5
+
+/// One CLI command's allowance: the shape of the web's per-route default (24 calls, 4,000 units).
+pub const RUN_CALLS: u64 = 24
+pub const RUN_UNITS: u64 = 4_000
+
+/// One window session's allowance, wider because the window runs for hours; the units still
+/// mirror the web's daily 1,200 work points, charged per request here rather than per route.
+pub const SESSION_CALLS: u64 = 240
+pub const SESSION_UNITS: u64 = 12_000
+
+/// One run's fixed allowance. The counters live behind one mutex, so every provider request of
+/// the run — in one task or five — draws on the same allowance, and the check-and-decrement is
+/// atomic: a refused request is charged nothing.
+pub layer FixedBudget(calls: u64, units: u64): Budget, BudgetReadout {
+    let state: std.sync.Shared<std.sync.Mutex<BudgetState>> = budget_state_new(calls, units)
+
+    fn charge(units: u64) fails { AppError } {
+        let outcome = std.sync.Shared.with_mutex<BudgetState, Result<(), AppError>>(state) { mut st =>
+            if st.units_left < units {
+                .Err(AppError.BudgetSpent { detail: "this run spent its allowance of work; nothing was sent" })
+            } else if st.calls_left == 0 {
+                .Err(AppError.BudgetSpent { detail: "this run spent its allowance of calls; nothing was sent" })
+            } else {
+                st.calls_left -= 1
+                st.units_left -= units
+                .Ok(())
+            }
+        }
+        outcome?
+    }
+
+    fn calls_left() -> u64 {
+        std.sync.Shared.with_mutex<BudgetState, u64>(state) { st => st.calls_left }
+    }
+
+    fn units_left() -> u64 {
+        std.sync.Shared.with_mutex<BudgetState, u64>(state) { st => st.units_left }
+    }
+}
+
+/// The units a text request of `len` characters weighs: one unit per about 1,000 characters,
+/// at least one.
+pub fn text_units(len: u64) -> u64 {
+    len / 1_000 + 1
+}
+
+/// Charges one provider request carrying about `len` characters of text.
+pub fn charge_text(len: u64) needs { Budget } fails { AppError } {
+    Budget.charge(text_units(len))?
+}
+
+/// Charges one provider request that uploads a document or a recording.
+pub fn charge_bytes() needs { Budget } fails { AppError } {
+    Budget.charge(UPLOAD_UNITS)?
+}
+
+/// Charges one provider request that carries no input, such as a poll.
+pub fn charge_call() needs { Budget } fails { AppError } {
+    Budget.charge(1)?
+}

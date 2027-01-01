@@ -190,7 +190,7 @@ pub fn open_state(move settings: Settings) -> State needs { Db, std.sys.Clock } 
 }
 
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, jobs: std.sync.Channel<Work>, events: std.sync.Channel<JobEvent>, stops: std.sync.Channel<()>)
-    needs { FsWrite, Db, std.sys.Clock, ui.desktop.Host, FileDialog }
+    needs { FsRead, FsWrite, Db, std.sys.Clock, ui.desktop.Host, FileDialog }
 {
     let before = s.selected
     match move msg {
@@ -388,7 +388,7 @@ priv fn submit(mut s: State, mut cmds: ui.Cmds<Msg>, jobs: std.sync.Channel<Work
     keep_polling(mut s, mut cmds)
 }
 
-pub fn apply_event(mut s: State, move event: JobEvent) needs { FsWrite, Db } {
+pub fn apply_event(mut s: State, move event: JobEvent) needs { FsRead, FsWrite, Db } {
     match move event {
         .Reading => s.stage = .Reading
         .Drafting => s.stage = .Drafting
@@ -450,7 +450,7 @@ pub fn apply_event(mut s: State, move event: JobEvent) needs { FsWrite, Db } {
 }
 
 /// Runs a chore Pulse was sure of, here where `FsWrite` is and never in a worker.
-priv fn show_found(mut s: State, found: Found) needs { FsWrite, Db } {
+priv fn show_found(mut s: State, found: Found) needs { FsRead, FsWrite, Db } {
     if found is .Quiet { return }
     // Turned off while a worker was looking: the chore stays in the queue instead.
     if found is .Chore { id } && s.pulse_on { s.notice = .Some(chore_line(id, try run_auto(id))) }
@@ -469,7 +469,7 @@ priv fn hold_buttons(mut s: State, mut cmds: ui.Cmds<Msg>) -> bool {
     was_locked
 }
 
-priv fn undo_move(mut s: State, id: i64, mut cmds: ui.Cmds<Msg>) needs { FsWrite, Db } {
+priv fn undo_move(mut s: State, id: i64, mut cmds: ui.Cmds<Msg>) needs { FsRead, FsWrite, Db } {
     if hold_buttons(mut s, mut cmds) { return }
     quiet(mut s)
     let result: Result<FileOp, AppError> = try undo(id)
@@ -480,7 +480,7 @@ priv fn undo_move(mut s: State, id: i64, mut cmds: ui.Cmds<Msg>) needs { FsWrite
     }
 }
 
-priv fn decide(mut s: State, id: i64, approving: bool, mut cmds: ui.Cmds<Msg>) needs { FsWrite, Db } {
+priv fn decide(mut s: State, id: i64, approving: bool, mut cmds: ui.Cmds<Msg>) needs { FsRead, FsWrite, Db } {
     // The words are about to change, so nothing can be decided about them.
     if s.is_refining(id) { return }
     if hold_buttons(mut s, mut cmds) { return }
@@ -646,16 +646,22 @@ pub fn error_line(e: AppError) -> str {
         .BadLanguage { code } => "Marrow doesn't speak $code."
         .NotFound { id } => "Item $id is gone."
         .NotPending { id, status } => "Item $id is already ${std.text.show(status)}."
+        .Stale { id } => "Item $id changed while you were reading it. Approve what is there now."
         .Sql { detail } => "The queue can't be read or saved: ${clipped(detail, MAX_DETAIL)}"
         .BadRow { detail } => "The queue has a broken row: ${clipped(detail, MAX_DETAIL)}"
         .Stuck { id, detail } => "Item $id says approved, but nothing changed on disk: ${clipped(detail, MAX_DETAIL)}"
         .NotAutomatic { id } => "Item $id needs your approval."
+        .NoConsent { detail } => clipped(detail, MAX_DETAIL)
+        .BudgetSpent { detail } => clipped(detail, MAX_DETAIL)
         .NotUndoable { id } => "Item $id has no file move to undo."
+        .UndoConflict { id } => "The file of item $id changed since Marrow moved it. Nothing was touched."
         .UndoNotSaved { id, detail } => "The file is back, but item $id couldn't be updated: ${clipped(detail, MAX_DETAIL)}"
         .Missing { path } => "File not found: $path"
         .AlreadyExists { path } => "Something is already at $path. Nothing was overwritten."
         .Refused { path } => "Marrow may not touch $path."
         .Io { path, detail } => "Couldn't use $path: ${clipped(detail, MAX_DETAIL)}"
         .Output { detail } => clipped(detail, MAX_DETAIL)
+        .NotExportable { id, detail } => "Item $id can't be exported: ${clipped(detail, MAX_DETAIL)}"
+        .Unrecoverable { path, detail } => "Nothing was deleted: $path holds recovery state that can't be read: ${clipped(detail, MAX_DETAIL)}"
     }
 }

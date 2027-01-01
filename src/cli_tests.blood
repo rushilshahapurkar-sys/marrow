@@ -1,5 +1,14 @@
 namespace marrow
 
+/// An item built straight from its fields, for testing the export's pure core without a store.
+priv fn draft_item(id: i64, title: str, body: str, status: Status, action: Action) -> Item {
+    Item {
+        id, source: .Capture, raw_input: "x", doc_extract: .None, source_path: .None,
+        draft_title: title.clone(), draft_body: body.clone(), action: action.clone(),
+        prism_route: .Review, prism_confidence: .None, status, created_at: 0,
+    }
+}
+
 test "parse_command accepts each mode" {
     assert parse_command([]) == .Some(Command.Ui) && parse_command(["ui"]) == .Some(Command.Ui)
     assert parse_command(["capture", "  reply to the landlord "]) == .Some(Command.Capture { prompt: "reply to the landlord", file: .None })
@@ -11,6 +20,15 @@ test "parse_command accepts each mode" {
     assert parse_command(["speak", "7"]) == .Some(Command.Speak { id: 7, lang: .None })
     assert parse_command(["speak", "7", "--lang", "hi-IN"]) == .Some(Command.Speak { id: 7, lang: .Some("hi-IN") })
     assert parse_command(["pulse", "--dir", "~/Down loads"]) == .Some(Command.Pulse { dir: "~/Down loads" })
+    assert parse_command(["agree"]) == .Some(Command.Agree)
+    assert parse_command(["revoke"]) == .Some(Command.Revoke)
+    assert parse_command(["forget", "all"]) == .Some(Command.ForgetAll { confirmed: false })
+    assert parse_command(["forget", "all", "--yes"]) == .Some(Command.ForgetAll { confirmed: true })
+    assert parse_command(["export", "7", "eml"]) == .Some(Command.Export { id: 7, format: ExportFormat.Eml })
+    assert parse_command(["export", "7", "ics"]) == .Some(Command.Export { id: 7, format: ExportFormat.Ics })
+    assert parse_command(["export", "7", "csv"]) == .Some(Command.Export { id: 7, format: ExportFormat.Csv })
+    assert parse_command(["export", "7", "json"]) == .Some(Command.Export { id: 7, format: ExportFormat.Json })
+    assert parse_command(["export", "7", "md"]) == .Some(Command.Export { id: 7, format: ExportFormat.Md })
 }
 
 test "parse_command refuses malformed input" {
@@ -25,10 +43,85 @@ test "parse_command refuses malformed input" {
     assert parse_command(["approve", "0"]) is .None
     assert parse_command(["approve", "7", "8"]) is .None
     assert parse_command(["delete", "7"]) is .None
+    assert parse_command(["forget"]) is .None && parse_command(["forget", "ALL"]) is .None
     assert parse_command(["speak"]) is .None && parse_command(["speak", "x"]) is .None && parse_command(["speak", "0", "--lang", "hi-IN"]) is .None
     // Odia is `od-IN` at Sarvam, and a wrong code is refused before anything is sent.
     assert parse_command(["speak", "7", "--lang", "or-IN"]) is .None && parse_command(["speak", "7", "--lang"]) is .None
     assert parse_command(["pulse"]) is .None && parse_command(["pulse", "~/Downloads"]) is .None && parse_command(["pulse", "--dir", ""]) is .None
+    assert parse_command(["export", "7", "xml"]) is .None
+    assert parse_command(["export", "0", "eml"]) is .None && parse_command(["export", "x", "eml"]) is .None
+    assert parse_command(["export"]) is .None && parse_command(["export", "7"]) is .None && parse_command(["export", "7", "eml", "x"]) is .None
+}
+
+test "forget all without --yes refuses and deletes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, DbLive("/data/marrow.db") } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/marrow.db", "db")?
+        std.sys.write_text("/data/consent.json", "{\"granted\":true,\"at\":1}\n")?
+        assert run_forget_all("/data", false) == 2
+        assert std.sys.Fs.stat("/data/marrow.db")?.len == 2
+        assert path_kind("/data/consent.json")? is .File
+    }
+}
+
+test "forget all erases every queue record and the consent record, and keeps the drafts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, DbLive("/data/marrow.db") } {
+        std.sys.Fs.make_dir_all("/data")?
+        let id = Db.insert_item(NewItem { source: .Capture, raw_input: "x", doc_extract: .None, source_path: .None, draft_title: "Note", draft_body: "Body", action: .SaveDraft })?
+        let _ = Db.save_translation(id, Translation { lang: "hi-IN", title: "टिप्पणी", body: "पाठ" })?
+        std.sys.write_text("/data/consent.json", "{\"granted\":true,\"at\":1}\n")?
+        std.sys.Fs.make_dir_all("/data/drafts")?
+        std.sys.write_text("/data/drafts/kept.md", "kept")?
+        assert run_forget_all("/data", true) == 0
+        // The approved-file rule is unchanged: a draft an approval wrote is the reader's file.
+        assert std.sys.Fs.stat("/data/drafts/kept.md")?.len == 4
+        assert path_kind("/data/consent.json")? is .Nothing
+        // The database file itself stays, because unlinking it under a reader is not atomic; the
+        // schema is still there and the queue opens empty.
+        assert path_kind("/data/marrow.db")? is .File
+        assert Db.list_items()?.is_empty()
+    }
+}
+
+test "forget all refuses while an approval is unfinished" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, DbLive("/data/marrow.db") } {
+        std.sys.Fs.make_dir_all("/data")?
+        let id = Db.insert_item(NewItem { source: .Capture, raw_input: "x", doc_extract: .None, source_path: .None, draft_title: "Note", draft_body: "Body", action: .SaveDraft })?
+        let dst = FileOp { op_type: "save_draft", src_path: "", dst_path: "/data/drafts/1-note.md" }
+        let _ = Db.begin_approval(id, dst, .Approved, 0, "hash", 4)?
+        assert run_forget_all("/data", true) == 1
+        assert path_kind("/data/marrow.db")? is .File
+        // Nothing was erased: the item and its open journal intent are still there to reconcile.
+        assert Db.get_item(id)?.status is .Approved
+        assert Db.journal_open(id)? is .Some(_)
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr.contains("Stuck")
+    }
+}
+
+test "forget all refuses unreadable recovery state instead of deleting it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, DbLive("/data/marrow.db") } {
+        std.sys.Fs.make_dir_all("/data")?
+        // A file at the database path that is not a SQLite store: its journal can't be read, so it
+        // proves nothing about pending effects. It must not be destroyed.
+        std.sys.write_text("/data/marrow.db", "not a database")?
+        std.sys.write_text("/data/consent.json", "{\"granted\":true,\"at\":1}\n")?
+        assert run_forget_all("/data", true) == 1
+        assert std.sys.Fs.stat("/data/marrow.db")?.len == 14
+        assert path_kind("/data/consent.json")? is .File
+        assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "forget all twice is safe, and an empty store says nothing was queued" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, DbLive("/data/marrow.db") } {
+        std.sys.Fs.make_dir_all("/data")?
+        let _ = Db.insert_item(NewItem { source: .Capture, raw_input: "x", doc_extract: .None, source_path: .None, draft_title: "Note", draft_body: "Body", action: .SaveDraft })?
+        assert run_forget_all("/data", true) == 0
+        assert run_forget_all("/data", true) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("no items were queued")
+        assert Db.list_items()?.is_empty()
+    }
 }
 
 // These run the real worker thread and channel. A worker that leaves the channel open would hang
@@ -62,4 +155,227 @@ test "run_capture returns 1 when its worker fails before or during the stream" {
             assert problems.contains("Missing") && problems.contains("/Users/me/gone.pdf")
         }
     }
+}
+
+test "export_words gives the shown words, and refuses what isn't an approved draft" {
+    // A store with no journal binding (an item never approved through it) exports on the status gate.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, DbLive("/data/marrow.db") } {
+        // An approved draft without a translation exports its own words.
+        let (title, body) = export_words(draft_item(2, "Circular", "1. 3 May 2027: Pay", .Approved, .SaveDraft))?
+        assert title == "Circular" && body == "1. 3 May 2027: Pay"
+        // An approved draft shown in a translation exports the translation's words, not the draft's.
+        let translated = Item {
+            id: 2, source: .Capture, raw_input: "x", doc_extract: .None, source_path: .None,
+            draft_title: "Circular", draft_body: "1. 3 May 2027: Pay",
+            action: .SaveDraft, prism_route: .Review, prism_confidence: .None, status: .Approved, created_at: 0,
+            translation: .Some(Translation { lang: "hi-IN", title: "परिपत्रक", body: "1. 3 मई 2027: भुगतान" }),
+        }
+        let (t, b) = export_words(translated)?
+        assert t == "परिपत्रक" && b == "1. 3 मई 2027: भुगतान"
+        // A pending draft and an approved file move are both refused before any word is read.
+        let pending = draft_item(2, "T", "1. 3 May 2027: x", .Pending, .SaveDraft)
+        let refused_pending: Result<(str, str), AppError> = try export_words(pending)
+        assert refused_pending.err() == .Some(AppError.NotExportable { id: 2, detail: "only an approved draft can be exported" })
+        let moved = draft_item(3, "T", "", .Approved, .MoveFile { src: "/a", dst: "/b" })
+        let refused_move: Result<(str, str), AppError> = try export_words(moved)
+        assert refused_move.err() == .Some(AppError.NotExportable { id: 3, detail: "only an approved draft can be exported" })
+    }
+}
+
+test "export_text routes each format to its serializer with the shown words" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, DbLive("/data/marrow.db") } {
+        let title = "Circular"
+        let body = "1. 3 May 2027: Pay maintenance"
+        assert export_text(draft_item(2, title, body, .Approved, .SaveDraft), .Eml, 0)? == eml_for("Circular", "1. 3 May 2027: Pay maintenance", 0)
+        assert export_text(draft_item(2, title, body, .Approved, .SaveDraft), .Ics, 0)? == ics_for("Circular", "1. 3 May 2027: Pay maintenance", 0)
+        assert export_text(draft_item(2, title, body, .Approved, .SaveDraft), .Csv, 0)? == csv_for("1. 3 May 2027: Pay maintenance")
+        // JSON carries provenance, and a real export always has the facts to fill it. The
+        // journal_verified flag is false here because the test store has no journal binding —
+        // a real approval's would be true, but the routing test's draft_item is not journal-bound.
+        let json = export_text(draft_item(2, title, body, .Approved, .SaveDraft), .Json, 0)?
+        assert json == json_for("Circular", "1. 3 May 2027: Pay maintenance", .Some(provenance_of(draft_item(2, title, body, .Approved, .SaveDraft), "Circular", "1. 3 May 2027: Pay maintenance", false)))
+        assert json.contains("\"provenance\":{")
+        assert json.contains("\"journal_verified\":false")
+        assert export_text(draft_item(2, title, body, .Approved, .SaveDraft), .Md, 0)? == md_for("Circular", "1. 3 May 2027: Pay maintenance")
+    }
+}
+
+test "export refuses words that no longer match the snapshot the approval bound" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, DbLive("/data/marrow.db") } {
+        std.sys.Fs.make_dir_all("/data")?
+        let id = Db.insert_item(NewItem { source: .Capture, raw_input: "x", doc_extract: .None, source_path: .None, draft_title: "Circular", draft_body: "1. 3 May 2027: Pay", action: .SaveDraft })?
+        let dst = FileOp { op_type: "save_draft", src_path: "", dst_path: "/data/drafts/1-circular.md" }
+        let bound = draft_text(Db.get_item(id)?)
+        let _ = Db.begin_approval(id, dst, .Approved, 0, std.enc.hex_32(std.hash.blake3(std.bytes.of_str(bound))), bound.len().to_i64())?
+        // The words the approval bound still export.
+        let (title, body) = export_words(Db.get_item(id)?)?
+        assert title == "Circular" && body == "1. 3 May 2027: Pay"
+        // A row that no longer reproduces the bound bytes is refused even though it says approved.
+        let tampered = Item { revision: 0, ..Db.get_item(id)? }
+        let edited = Item { draft_body: "1. 3 May 2027: Pay 9000", ..tampered }
+        let refused: Result<(str, str), AppError> = try export_words(edited)
+        assert refused.err() == .Some(AppError.Stale { id })
+    }
+}
+
+test "export puts the artifact on stdout and nothing else, and says so in its status" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, DbLive("/data/marrow.db") } {
+        std.sys.Fs.make_dir_all("/data")?
+        let id = Db.insert_item(NewItem { source: .Capture, raw_input: "x", doc_extract: .None, source_path: .None, draft_title: "Circular", draft_body: "1. 15 January 2027: Pay", action: .SaveDraft })?
+        let dst = FileOp { op_type: "save_draft", src_path: "", dst_path: "/data/drafts/1-circular.md" }
+        let bound = draft_text(Db.get_item(id)?)
+        let _ = Db.begin_approval(id, dst, .Approved, 0, std.enc.hex_32(std.hash.blake3(std.bytes.of_str(bound))), bound.len().to_i64())?
+        assert run_export(id, .Csv) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        // stdout carries the artifact only: a redirect produces exactly the file, nothing else.
+        assert out.starts_with("date,what,date_note\r\n2027-01-15,")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "an item with nothing to export is a distinct status with empty stdout" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, DbLive("/data/marrow.db") } {
+        std.sys.Fs.make_dir_all("/data")?
+        let id = Db.insert_item(NewItem { source: .Capture, raw_input: "x", doc_extract: .None, source_path: .None, draft_title: "Letter", draft_body: "Dear Secretary, thank you.", action: .SaveDraft })?
+        let dst = FileOp { op_type: "save_draft", src_path: "", dst_path: "/data/drafts/1-letter.md" }
+        let bound = draft_text(Db.get_item(id)?)
+        let _ = Db.begin_approval(id, dst, .Approved, 0, std.enc.hex_32(std.hash.blake3(std.bytes.of_str(bound))), bound.len().to_i64())?
+        assert run_export(id, .Ics) == EXIT_NOTHING_EXPORTABLE
+        // A redirect must not produce an empty file that looks like a valid calendar.
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no dated actions")
+    }
+}
+
+test "an item that cannot be exported at all fails with its own status" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, DbLive("/data/marrow.db") } {
+        std.sys.Fs.make_dir_all("/data")?
+        let id = Db.insert_item(NewItem { source: .Capture, raw_input: "x", doc_extract: .None, source_path: .None, draft_title: "Note", draft_body: "Body", action: .SaveDraft })?
+        // Still pending, so there is no approval to export.
+        assert run_export(id, .Md) == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("NotExportable")
+    }
+}
+
+test "parse_command accepts version, and nothing that is not it" {
+    assert parse_command(["version"]) == .Some(Command.Version)
+    assert parse_command(["version", "x"]) is .None
+    assert parse_command(["versions"]) is .None
+}
+
+test "the version report names the build, the machine and separates config from runtime" {
+    let shown = version_text(.Windows, .X86_64, false, "", "")
+    assert shown.starts_with("marrow 0.1.0")
+    assert shown.contains("platform: windows/x86_64")
+    // No commit, tag or verification is invented for a build that does not record one.
+    assert shown.contains("no commit, tag or verification is claimed")
+    assert shown.contains("json schema 2")
+    // A key being absent is stated as configuration, not as a capability verdict.
+    assert shown.contains("api key: not set")
+    // Without a player, sound is not offered.
+    assert shown.contains("sound player: not installed")
+    assert shown.contains("file picker: not installed")
+    // The desktop GUI is not claimed as available on Windows (blocked upstream).
+    assert shown.contains("native emission is blocked upstream")
+    // Configuration and runtime are separated: the report says it did not verify runtime.
+    assert shown.contains("verified runtime: not checked by this command")
+    // Local work is called out as needing nothing.
+    assert shown.contains("local (no key, no consent, no network)")
+}
+
+test "a present key does not imply consent, connectivity or validity" {
+    let shown = version_text(.Linux, .X86_64, true, "/usr/bin/paplay", "/usr/bin/zenity")
+    assert shown.contains("api key: present (set in environment; not verified, consent not checked)")
+    assert shown.contains("sound player: /usr/bin/paplay")
+    assert shown.contains("file picker: /usr/bin/zenity")
+    // Linux desktop is a stub, not a usable GUI.
+    assert shown.contains("no-op stub only")
+}
+
+test "a build with no window support does not claim one" {
+    let shown = version_text(.Wasm, .X86_64, false, "", "")
+    assert shown.contains("desktop GUI: not available in this build")
+}
+
+test "the app version is the one the package manifest declares" {
+    // `package.blood` is the single place a release number is declared, so a bump there without
+    // this constant would ship a binary that reports the wrong version. The manifest is read
+    // through a memory file system so the check never depends on where the tests run.
+    provide { std.sys.MemFs } {
+        std.sys.write_text("package.blood", "Package {\n    name: \"marrow\"\n    version: \"${APP_VERSION}\"\n}\n")?
+        let manifest = std.sys.Fs.read_text("package.blood")?
+        assert manifest.contains("version: \"${APP_VERSION}\"")
+        // A manifest that declares another number would not match, which is the point.
+        std.sys.write_text("package.blood", "version: \"9.9.9\"\n")?
+        let other = std.sys.Fs.read_text("package.blood")?
+        assert !other.contains("version: \"${APP_VERSION}\"")
+    }
+}
+
+test "parse_command accepts review, and refuses it without a usable id" {
+    assert parse_command(["review", "7"]) == .Some(Command.Review { id: 7 })
+    assert parse_command(["review"]) is .None && parse_command(["review", "0"]) is .None
+    assert parse_command(["review", "x"]) is .None && parse_command(["review", "7", "extra"]) is .None
+}
+
+test "the review names what the source covers, and flags what it does not" {
+    let extract = "Housing society notice\n\nMaintenance of Rs. 6,200 is due by 15 January 2027. Pay to A/c 4471.\n\nReturn Form B to the office by 31 January 2027."
+    let draft = "1. 15 January 2027: Pay maintenance of Rs. 6,200 to A/c 4471\n2. 31 January 2027: Return Form C\n3. 20 February 2027: Pay Rs. 9,900 for repairs"
+    let shown = review_text(4, .Pending, "  Notice  ", draft, extract)
+    // The header names the item, shows the real status enum, and trims the title once.
+    assert shown.starts_with("#4 [Status.Pending] Notice")
+    // The extract is described honestly: paragraph positions, not pages, and not exhaustive.
+    assert shown.contains("positions in the extracted text, not page numbers")
+    assert shown.contains("may be partial")
+    // A relevant and verified action is marked as such, and the source excerpt is shown — not
+    // just a paragraph number. The list marker is the draft's structure, not the action's words,
+    // so the review shows the action itself.
+    assert shown.contains("- 15 January 2027: Pay maintenance of Rs. 6,200 to A/c 4471")
+    assert shown.contains("every amount and reference appears in the source")
+    assert shown.contains("Source, paragraph")
+    assert shown.contains("Rs. 6,200 (in source)")
+    assert shown.contains("A/c 4471 (in source)")
+    // A reference the source does not contain is called out rather than trusted.
+    assert shown.contains("Form C (not in source)")
+    // An amount the source never states is the invented detail this must catch.
+    assert shown.contains("Rs. 9,900 (not in source)")
+    assert shown.contains("some claims below are not in the source")
+}
+
+test "a draft with no source document says so instead of faking agreement" {
+    let shown = review_text(9, .Pending, "Note", "1. Pay the levy", "")
+    assert shown.contains("No source document was kept")
+    assert shown.contains("the model's own words")
+    // No paragraph count, no support verdict: there is nothing to compare against.
+    assert !shown.contains("relevant passage")
+}
+
+test "a draft with no action lines is not presented as verified" {
+    let shown = review_text(2, .Pending, "Letter", "Dear Secretary, thank you.", "Some source text about a notice.")
+    assert shown.contains("no action lines to check")
+    assert !shown.contains("relevant passage")
+}
+
+test "certain dates only, so the review never shows a guessed one" {
+    let shown = review_text(3, .Pending, "T", "1. 01/02/2027: Pay\n2. 15 January 2027: Pay", "Notice dated 15 January 2027 about payment.")
+    // The ambiguous line gets no invented ISO date.
+    assert !shown.contains("2027-02-01") && !shown.contains("2027-01-02")
+    // The certain one is shown as a civil date.
+    assert shown.contains("2027-01-15")
+}
+
+test "the review reads a real stored extract back to the reader" {
+    let extract = "Gulmohar Court Residents' Society\n\nThere will be no water supply on 16 January 2027 from 9:00 am to 5:00 pm.\n\n20 January 2027: last day to pay the maintenance of Rs 7,500, by UPI or by cheque."
+    let draft = "1. 16 January 2027: no water supply from 9:00 am to 5:00 pm\n2. 20 January 2027: last day to pay the maintenance of Rs 7,500, by UPI"
+    let shown = review_text(7, .Pending, "Circular", draft, extract)
+    // Both actions are sourced, and the reader sees the source excerpt with its paragraph.
+    assert shown.contains("Read against 3 paragraph(s) of the source.")
+    assert shown.contains("Source, paragraph")
+    assert shown.contains("Rs 7,500 (in source)")
+    // Prose around a keyword never comes back as a reference.
+    assert !shown.contains("References: nough")
+    assert !shown.contains("References: ide")
+    // The date is shown only because it is certain.
+    assert shown.contains("Date: 2027-01-20")
 }

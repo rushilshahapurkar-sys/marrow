@@ -20,9 +20,16 @@ priv layer DbStub: Db {
     fn list_items() -> Vec<Item> fails { AppError } { [] }
     fn list_activity() -> Vec<Activity> fails { AppError } { [] }
     fn skip_item(id: i64) fails { AppError } { fail AppError.NotFound { id } }
-    fn begin_approval(id: i64, _op: FileOp, _done: Status) -> i64 fails { AppError } { fail AppError.NotFound { id } }
+    fn forget_item(id: i64) fails { AppError } { fail AppError.NotFound { id } }
+    fn forget_all() -> i64 fails { AppError } { fail AppError.Unrecoverable { path: HOME.clone(), detail: "no store" } }
+    fn begin_approval(id: i64, _op: FileOp, _done: Status, _revision: i64, _hash: str, _size: i64) -> JournalEntry fails { AppError } { fail AppError.NotFound { id } }
     fn cancel_approval(id: i64, _undo_id: i64) fails { AppError } { fail AppError.NotFound { id } }
     fn undo_entries(_item_id: i64) -> Vec<UndoEntry> fails { AppError } { [] }
+    fn journal_open(_item_id: i64) -> Option<JournalEntry> fails { AppError } { .None }
+    fn journal_open_all() -> Vec<JournalEntry> fails { AppError } { [] }
+    fn journal_moves(_item_id: i64) -> Vec<JournalEntry> fails { AppError } { [] }
+    fn journal_draft(_item_id: i64) -> Option<JournalEntry> fails { AppError } { .None }
+    fn journal_mark(_journal_id: i64, _state: JournalState, _error: Option<str>) fails { AppError } {}
     fn begin_undo(id: i64, _op: FileOp) -> i64 fails { AppError } { fail AppError.NotFound { id } }
     fn cancel_undo(_undo_id: i64) fails { AppError } {}
     fn finish_undo(id: i64) fails { AppError } { fail AppError.NotFound { id } }

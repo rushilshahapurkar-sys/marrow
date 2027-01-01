@@ -1,0 +1,51 @@
+namespace marrow
+
+/// Contract checks for the provider request budget: the allowance binds, a refused request
+/// charges nothing, and the charge helpers weight text by its length and uploads flat.
+test "the allowance binds calls and units, and a refused request charges nothing" {
+    provide { FixedBudget(2, 3) } {
+        charge_text("ab".len())?
+        charge_text("0123456789".len())?
+        // Both calls spent; the third is refused because calls_left is zero.
+        let third: Result<(), AppError> = try charge_text("x".len())
+        assert third.err() is .Some(AppError.BudgetSpent { .. })
+        // The refused charge left the allowance as it was: zero calls, one unit.
+        assert BudgetReadout.calls_left() == 0
+        assert BudgetReadout.units_left() == 1
+        // Another charge is also refused, and also charges nothing.
+        let fourth: Result<(), AppError> = try charge_call()
+        assert fourth.err() is .Some(AppError.BudgetSpent { .. })
+        assert BudgetReadout.calls_left() == 0
+        assert BudgetReadout.units_left() == 1
+    }
+}
+
+test "a request the allowance cannot hold is charged nothing" {
+    provide { FixedBudget(1, 10) } {
+        charge_text("hello".len())?
+        assert BudgetReadout.calls_left() == 0 && BudgetReadout.units_left() == 9
+        // Out of calls: the units stay where they were.
+        let got: Result<(), AppError> = try charge_bytes()
+        assert got.err() is .Some(AppError.BudgetSpent { .. })
+        assert BudgetReadout.units_left() == 9
+    }
+}
+
+test "text is weighted by its length, uploads and polls are flat" {
+    provide { FixedBudget(10, 20) } {
+        charge_text("".len())?
+        assert BudgetReadout.units_left() == 19
+        charge_bytes()?
+        assert BudgetReadout.units_left() == 14
+        charge_call()?
+        assert BudgetReadout.units_left() == 13
+        assert BudgetReadout.calls_left() == 7
+    }
+}
+
+test "the text weight is one unit per about a thousand characters" {
+    assert text_units(0) == 1
+    assert text_units(999) == 1
+    assert text_units(1_000) == 2
+    assert text_units(2_500) == 3
+}

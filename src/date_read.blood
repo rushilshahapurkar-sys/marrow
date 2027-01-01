@@ -1,0 +1,245 @@
+/// Reading dates out of a document's words, with the certainty of each reading made explicit.
+///
+/// Ordering is not certainty. A sort only needs one number per line, but an export needs to know
+/// whether that number is something the document actually says. A separated number near a month
+/// name ("Rs. 620 ... May"), a numeric pair that could be either DD/MM or MM/DD, a day and month
+/// with no year, and an impossible day like 30 February all fail to be a certain date — for
+/// different reasons, and the reader is told which. This is the one reading model the serializers
+/// describe, so a guess cannot become a calendar event on one platform while staying a note on the
+/// other.
+namespace marrow
+
+/// Why a date could not be read with certainty. `Plain` means no date-like token was found at all,
+/// so there is nothing to warn the reader about.
+@derive(Copy, std.Eq, std.Show)
+pub enum DateStance {
+    /// The source states this date, so it may become an effect.
+    Certain,
+    /// Day and month could be either order, so neither is assumed.
+    AmbiguousOrder,
+    /// A day and month are stated without a year, so no year is invented.
+    MissingYear,
+    /// The stated numbers do not form a real calendar day.
+    NotADay,
+    /// A month name appears, but no day number is bound to it.
+    NoDay,
+    /// Date-like text was found but nothing could be read from it.
+    Unreadable,
+    /// No date-like token at all.
+    Plain,
+}
+
+/// A reading of one action line: the calendar key when certain, and always the reason it is or is
+/// not trustworthy. `key` is `NO_DATE` unless `stance` is `Certain`.
+@derive(Copy, std.Eq, std.Show)
+pub struct DateRead {
+    pub key: u64,
+    pub stance: DateStance,
+}
+
+/// The year range a document's number is accepted as a year in. Below `MIN_YEAR` a four-digit run
+/// is an amount or an identifier; above `MAX_YEAR` it is not a plausible civil date.
+pub const MIN_YEAR: u64 = 1900
+pub const MAX_YEAR: u64 = 2199
+
+/// Sorts after every real date.
+pub const NO_DATE: u64 = 99_999_999
+
+/// Whether this reading may become a dated effect, such as a calendar event or a CSV date cell.
+pub fn read_is_certain(r: DateRead) -> bool {
+    r.stance is .Certain && r.key != NO_DATE
+}
+
+/// Two-padded calendar part, as in `05`.
+pub fn two(n: u64) -> str {
+    if n < 10 { return "0${n}" }
+    "${n}"
+}
+
+/// A certain reading as `YYYY-MM-DD`, or "" when it is not certain. Zero-padded and independent of
+/// the machine's locale and time zone: these are civil dates from the document, not instants.
+pub fn date_iso(r: DateRead) -> str {
+    if !read_is_certain(r) { return "" }
+    let year = r.key / 10_000
+    let month = (r.key % 10_000) / 100
+    let day = r.key % 100
+    "${year}-${two(month)}-${two(day)}"
+}
+
+/// One short phrase for the reader, saying why a reading is not certain. "" for a certain reading
+/// and for `Plain`, where there is nothing to explain.
+pub fn stance_note(s: DateStance) -> str {
+    match s {
+        .Certain => ""
+        .AmbiguousOrder => "day and month could be in either order"
+        .MissingYear => "the year is not stated"
+        .NotADay => "that is not a day on the calendar"
+        .NoDay => "no day number is given"
+        .Unreadable => "the date could not be read"
+        .Plain => ""
+    }
+}
+
+/// The reading of `text`: the first date it states certainly, or the most specific reason it does
+/// not. Range and "22 and 23 January" forms read as their first day.
+pub fn read_date(text: str) -> DateRead {    let words = words_of(text)
+    let named = scan_named(words)
+    let numeric = scan_numeric(words)
+    // A named month is the stronger reading: "5 May 2027" is not made ambiguous by a stray number
+    // pair elsewhere in the same line.
+    if named.stance is .Certain { return named }
+    if numeric.stance is .Certain { return numeric }
+    if named.stance is .Plain { numeric } else { named }
+}
+
+/// `read_date`'s key, for code that only sorts.
+pub fn date_key(text: str) -> u64 {
+    read_date(text).key
+}
+
+/// The last day of `month` in `year`, leap years and the 400-year rule included.
+pub fn days_in_month(month: u64, year: u64) -> u64 {
+    if month == 2 {
+        if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+/// Scans for month-year-day forms, remembering the most specific reason one failed.
+priv fn scan_named(words: [str]) -> DateRead {
+    let reason = DateStance.Plain
+    for i in 0..words.len() {
+        let month = month_number(words[i])
+        if month == 0 { continue }
+        let year = year_near(words, i)
+        let day = if i > 0 { first_day(words, i - 1) } else { 0u64 }
+        let day = if day > 0 { day } else { number_at(words, i + 1, 31) }
+        if year > 0 && day > 0 {
+            if day > days_in_month(month, year) { return DateRead { key: NO_DATE, stance: .NotADay } }
+            return DateRead { key: year * 10_000 + month * 100 + day, stance: .Certain }
+        }
+        if year == 0 && day > 0 { reason = better(reason, DateStance.MissingYear) }
+        else if year > 0 && day == 0 { reason = better(reason, DateStance.NoDay) }
+    }
+    DateRead { key: NO_DATE, stance: reason }
+}
+
+/// Scans for the three-number forms, remembering whether one was merely order-ambiguous.
+priv fn scan_numeric(words: [str]) -> DateRead {
+    let reason = DateStance.Plain
+    for i in 0..words.len() {
+        let (key, why) = numeric_at(words, i)
+        if key != NO_DATE { return DateRead { key, stance: .Certain } }
+        reason = better(reason, why)
+    }
+    DateRead { key: NO_DATE, stance: reason }
+}
+
+/// Keeps the reason that tells the reader the most: a specific failure beats a plain absence, and
+/// an impossible day is a stronger statement about the source than an ambiguous order.
+priv fn better(held: DateStance, candidate: DateStance) -> DateStance {
+    if rank(candidate) > rank(held) { candidate } else { held }
+}
+
+priv fn rank(s: DateStance) -> u64 {
+    match s {
+        .Plain => 0
+        .NoDay => 1
+        .Unreadable => 2
+        .MissingYear => 3
+        .AmbiguousOrder => 4
+        .NotADay => 5
+        .Certain => 6
+    }
+}
+
+/// Three consecutive numeric runs at `i`, `i+1`, `i+2`, with the reason they don't form one certain
+/// date. The third must be a year. A first number above 12 is the day, and so is a second number
+/// above 12; when both are 12 or less either order is possible, so neither is assumed.
+priv fn numeric_at(words: [str], i: u64) -> (u64, DateStance) {
+    if i + 2 >= words.len() { return (NO_DATE, DateStance.Plain) }
+    let a = number_at(words, i, 31)
+    let b = number_at(words, i + 1, 31)
+    let year = number_at(words, i + 2, MAX_YEAR)
+    if year < MIN_YEAR || a == 0 || b == 0 { return (NO_DATE, DateStance.Plain) }
+    if a > 12 && b <= 12 {
+        if a > days_in_month(b, year) { return (NO_DATE, DateStance.NotADay) }
+        (year * 10_000 + b * 100 + a, DateStance.Certain)
+    } else if b > 12 && a <= 12 {
+        if b > days_in_month(a, year) { return (NO_DATE, DateStance.NotADay) }
+        (year * 10_000 + a * 100 + b, DateStance.Certain)
+    } else if a <= 12 && b <= 12 {
+        (NO_DATE, DateStance.AmbiguousOrder)
+    } else {
+        (NO_DATE, DateStance.Plain)
+    }
+}
+
+/// The day before a month name, or the first of two in "22 and 23 January".
+pub fn first_day(words: [str], at: u64) -> u64 {
+    let day = number_at(words, at, 31)
+    if day == 0 || at < 2 || !is_joiner(words[at - 1]) { return day }
+    let earlier = number_at(words, at - 2, 31)
+    if earlier > 0 && earlier < day { earlier } else { day }
+}
+
+/// The year in "5 May 2027", "May 5, 2027" or "5 May to 9 June 2027", where `at` is the first
+/// month. A range that crosses the new year ("30 December to 2 January 2028") starts in the earlier
+/// year, so the month that opens it takes the year before the one the range ends in.
+pub fn year_near(words: [str], at: u64) -> u64 {
+    let end_month: u64 = 0
+    for ahead in [1u64, 2, 3, 4] {
+        let year = number_at(words, at + ahead, MAX_YEAR)
+        if year >= MIN_YEAR { return if end_month > 0 && end_month < month_number(words[at]) { year - 1 } else { year } }
+        if at + ahead >= words.len() { return 0 }
+        let word = words[at + ahead]
+        if month_number(word) > 0 { end_month = month_number(word) }
+        if !is_joiner(word) && month_number(word) == 0 && number_at(words, at + ahead, 31) == 0 { return 0 }
+    }
+    0
+}
+
+pub fn is_joiner(word: str) -> bool { word == "to" || word == "and" || word == "until" }
+
+pub fn month_number(word: str) -> u64 {
+    for i in 0..12 { if word == MONTHS[i] || word == MONTH_NAMES[i] { return i + 1 } }
+    if word == "sept" { 9 } else { 0 }
+}
+
+/// The number at `at`, with or without "st", "nd", "rd" or "th", or 0 if there is none up to `max`.
+pub fn number_at(words: [str], at: u64, max: u64) -> u64 {
+    if at >= words.len() { return 0 }
+    let word = words[at]
+    let digits = std.text.skip_bytes(word, 0, { b => std.text.is_ascii_digit(b) })
+    if digits == 0 || digits > 4 { return 0 }
+    let rest = word[digits..word.len()]
+    if !rest.is_empty() && rest != "st" && rest != "nd" && rest != "rd" && rest != "th" { return 0 }
+    let n = std.text.parse_u64(word[0..digits]) catch { std.Malformed { .. } | std.Overflow { .. } => return 0 }
+    if n <= max { n } else { 0 }
+}
+
+/// Lowercase runs of ASCII letters and digits, with a dash read as "to".
+pub fn words_of(dashed: str) -> Vec<str> {
+    let text = dashed.replace("-", " to ").replace("\u{2013}", " to ")
+    let words: Vec<str> = []
+    let word = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 128 && std.text.is_ascii_alnum(b) {
+            word.push_byte(std.text.ascii_lower(b))
+        } else if !word.is_empty() {
+            words.push(word.clone())
+            word.clear()
+        }
+    }
+    if !word.is_empty() { words.push(move word) }
+    words
+}
+
+priv const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+priv const MONTH_NAMES: [str; 12] = [
+    "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
+]

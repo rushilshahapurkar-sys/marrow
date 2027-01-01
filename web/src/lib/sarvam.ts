@@ -1,5 +1,7 @@
 /** Every call to Sarvam. Imported by route handlers only, so the key never reaches the browser. */
+import { Budget, BudgetExhausted, pool } from "./budget.ts";
 import { checkDates } from "./dates.ts";
+import { soundWav } from "./inspect.ts";
 import { parseRefined, REFINE_SYSTEM, type Refined } from "./refine.ts";
 import * as P from "./prompts.ts";
 import type { Tool } from "./steps.ts";
@@ -13,7 +15,7 @@ const DOC_POLL_MS = 1_000;
 const DOC_MAX_POLLS = 120;
 const MAX_GET_FAILURES = 3;
 /** The Mac app drafts from whole documents. A public page needs a ceiling on what one click can cost. */
-const MAX_DOCUMENT_CHARS = 24_000;
+export const MAX_DOCUMENT_CHARS = 24_000;
 const PARTIAL_NOTE = "[Some pages of this document could not be read.]";
 
 /** A failure with words that are safe to show. */
@@ -25,29 +27,60 @@ export class AppError extends Error {
   }
 }
 
-async function send(path: string, init: RequestInit): Promise<Response> {
+async function send(path: string, init: RequestInit, spend?: { budget: Budget; units: number }): Promise<Response> {
   const key = process.env.SARVAM_API_KEY;
   if (!key) throw new AppError("This preview has no Sarvam key set, so nothing can run.", 503);
-  let res: Response;
-  try {
-    res = await fetch(API + path, {
-      ...init,
-      headers: { ...init.headers, "api-subscription-key": key },
-      signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
-    });
-  } catch (e) {
-    console.error("sarvam", path, (e as Error).name);
-    throw new AppError("Sarvam didn't answer. Try again.", 504);
+  // One call, at most two retries, and only for the statuses where trying again can help. A
+  // validation error or a refused key is never retried.
+  const RETRYABLE = new Set([429, 500, 502, 503, 504]);
+  for (let attempt = 1; ; attempt++) {
+    let held = false;
+    try {
+      if (spend) {
+        await spend.budget.enter();
+        held = true;
+        spend.budget.charge(spend.units);
+      }
+      const timer = spend ? spend.budget.signal(init.signal ?? undefined) : undefined;
+      let res: Response;
+      try {
+        res = await fetch(API + path, {
+          ...init,
+          headers: { ...init.headers, "api-subscription-key": key },
+          signal: timer ? timer.signal : AbortSignal.timeout(CALL_TIMEOUT_MS),
+        });
+      } finally {
+        timer?.cancel();
+      }
+      if (res.ok) return res;
+      const body = await res.text().catch(() => "");
+      // The server log keeps the status and the reply's length only. A provider error can echo
+      // the document that triggered it, so no part of the body belongs in a log.
+      console.error("sarvam", path, res.status, `${body.length} chars`);
+      if (RETRYABLE.has(res.status) && attempt < 3) {
+        const asked = Number(res.headers.get("retry-after"));
+        const wait = Math.min(Math.max(Number.isFinite(asked) && asked > 0 ? asked * 1000 : 0, 500 * 2 ** (attempt - 1) + Math.floor(Math.random() * 250)), 5_000);
+        // The slot is held while waiting; the wait is bounded, so the cap on live requests holds.
+        if (!spend || wait <= spend.budget.msLeft) {
+          await pause(wait);
+          continue;
+        }
+      }
+      if (body.includes("maximum limit of 30 seconds")) throw new AppError("Recordings here can be 30 seconds long. The Mac app takes longer ones.", 413);
+      if (body.includes("Failed to read the file")) throw new AppError("That file can't be read. Export it again, as .m4a, .mp3 or .wav for sound.", 422);
+      if (res.status === 401 || res.status === 403) throw new AppError("Sarvam refused this preview's key.", 503);
+      if (res.status === 429) throw new AppError("Sarvam is busy. Wait a minute and try again.", 503);
+      throw new AppError(`Sarvam couldn't do that (${res.status}). Try again.`);
+    } catch (e) {
+      if (e instanceof AppError) throw e;
+      if (e instanceof BudgetExhausted) throw new AppError("That grew too expensive for this preview. Try again.", 429);
+      if (init.signal?.aborted) throw e;
+      console.error("sarvam", path, (e as Error).name);
+      throw new AppError("Sarvam didn't answer. Try again.", 504);
+    } finally {
+      if (held) spend?.budget.release();
+    }
   }
-  if (res.ok) return res;
-  const body = clipped(await res.text().catch(() => ""), 300);
-  // For the server log only. The visitor gets the plain sentence.
-  console.error("sarvam", path, res.status, body);
-  if (body.includes("maximum limit of 30 seconds")) throw new AppError("Recordings here can be 30 seconds long. The Mac app takes longer ones.", 413);
-  if (body.includes("Failed to read the file")) throw new AppError("That file can't be read. Export it again, as .m4a, .mp3 or .wav for sound.", 422);
-  if (res.status === 401 || res.status === 403) throw new AppError("Sarvam refused this preview's key.", 503);
-  if (res.status === 429) throw new AppError("Sarvam is busy. Wait a minute and try again.", 503);
-  throw new AppError(`Sarvam couldn't do that (${res.status}). Try again.`);
 }
 
 const postJson = async (path: string, body: unknown) =>
@@ -70,7 +103,9 @@ async function complete(model: string, system: string, user: string, schema?: { 
     }),
   });
   const choice = reply?.choices?.[0];
-  if (choice?.finish_reason && choice.finish_reason !== "stop") throw new AppError("The draft stopped early, so nothing was queued. Try again.");
+  if (!choice) throw badReply();
+  // A reply without a stop marker may simply have run out of room; it is not a finished draft.
+  if (choice.finish_reason !== "stop") throw new AppError("The draft stopped early, so nothing was queued. Try again.");
   const content = choice?.message?.content;
   if (typeof content !== "string" || !content.trim()) throw badReply();
   return content.replace(/^(?:[ \t\r]*\n)+/, "");
@@ -92,7 +127,7 @@ function parseStrings<K extends string>(text: string, keys: K[]): Record<K, stri
 export type Run = <T>(call: { tool: Tool; doing: string; input: string }, work: () => Promise<T>, done: (made: T) => { result: string; output?: string }) => Promise<T>;
 const quietly: Run = (_call, work) => work();
 
-export type Attachment = { name: string; text: string };
+export type Attachment = { name: string; text: string; partial?: boolean };
 export type Draft = { title: string; body: string };
 
 /** Plans the work, then writes it, with the same prompts and rules as src/drafter.blood. */
@@ -103,7 +138,12 @@ export async function draft(prompt: string, attached: Attachment | null, model: 
   const input = attached ? `The request and ${attached.name}` : "The request";
   const plan = await run(
     { tool, doing: "Planning the work", input },
-    async () => parseStrings(await complete(model, P.PLAN_SYSTEM, document ? `${prompt}\n\n${document}` : prompt, { name: "plan", schema: P.PLAN_SCHEMA }), ["title", "shape", "action"]),
+    async () => {
+      const made = parseStrings(await complete(model, P.PLAN_SYSTEM, document ? `${prompt}\n\n${document}` : prompt, { name: "plan", schema: P.PLAN_SCHEMA }), ["title", "shape", "action"]);
+      // The plan's shape decides how the draft is written; anything else is not a plan.
+      if (made.shape !== "list" && made.shape !== "prose") throw badReply();
+      return made;
+    },
     (made) => ({ result: made.shape === "list" ? "Planned a list" : "Planned a letter or message", output: JSON.stringify(made, null, 2) }),
   );
   if (plan.action !== "save_draft") throw new AppError("Moving files needs the Mac app. This preview drafts text.", 422);
@@ -144,13 +184,13 @@ export async function quickBrief(text: string): Promise<{ title: string; summary
 
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
-/** Reads a job, riding out a few failures in a row. Reading costs nothing, unlike starting a job. */
+/** Reads a job, riding out a few network failures in a row. Reading costs nothing, unlike starting a job. Only the "didn't answer" failure is ridden out: a refused key, a bad reply or a spent budget is not worth a second try. */
 async function getPatiently(path: string) {
   for (let failures = 1; ; failures++) {
     try {
       return await (await send(path, {})).json();
     } catch (e) {
-      if (failures >= MAX_GET_FAILURES) throw e;
+      if (!(e instanceof AppError) || e.status !== 504 || failures >= MAX_GET_FAILURES) throw e;
       await pause(DOC_POLL_MS);
     }
   }
@@ -158,7 +198,7 @@ async function getPatiently(path: string) {
 
 type DocBlock = { text: string; reading_order: number };
 
-export async function readDocument(file: Blob): Promise<string> {
+export async function readDocument(file: Blob): Promise<{ text: string; partial: boolean }> {
   const form = new FormData();
   form.set("digital_text", "true");
   // Sarvam looks at the content, not the name, so the real file name stays private.
@@ -179,8 +219,9 @@ export async function readDocument(file: Blob): Promise<string> {
     .map((b) => b.text.trim())
     .filter(Boolean);
   if (!parts.length) throw new AppError("No text was found in that file.", 422);
-  const partial = results.status === "partially_completed" || docs.some((d) => d.partial);
-  return [...parts, ...(partial ? [PARTIAL_NOTE] : [])].join("\n\n");
+  // The partial flag is data the queue and the page can show, not a sentence in the extract.
+  const partial = results.status === "partially_completed" || docs.some((d) => d.partial) === true;
+  return { text: parts.join("\n\n"), partial };
 }
 
 // --- Saaras ---
@@ -202,10 +243,17 @@ export type Facts = { file_name: string; kind: string; size_bytes: number; text:
 export type Verdict = { chore: number; review: number; ignore: number; matters: number };
 export type Route = "auto" | "review" | "snooze";
 
-/** src/prism.blood: anything that isn't clearly a chore or clearly noise goes to the person. */
+/** How far the three route odds may drift from summing to one and still be a distribution. */
+const SUM_TOLERANCE = 0.02;
+/** How far a sure answer must lead the runner-up before a file moves without asking. */
+const MARGIN = 0.2;
+
+/** src/prism.blood: anything that isn't clearly a chore or clearly noise goes to the person.
+    Odds that don't add up are not a distribution, so they never move a file; they go to review. */
 export function gate(v: Verdict): Route {
-  if (v.chore >= 0.9 && v.matters <= 0.2) return "auto";
-  if (v.ignore >= 0.9 && v.matters <= 0.2) return "snooze";
+  if (Math.abs(v.chore + v.review + v.ignore - 1) > SUM_TOLERANCE) return "review";
+  if (v.chore >= 0.9 && v.matters <= 0.2 && v.chore - v.review >= MARGIN) return "auto";
+  if (v.ignore >= 0.9 && v.matters <= 0.2 && v.ignore - v.chore >= MARGIN) return "snooze";
   return "review";
 }
 
@@ -219,39 +267,80 @@ export async function triage(state: Facts): Promise<Verdict> {
 
 // --- Translate ---
 
-async function translateChunk(input: string, from: LangCode, to: LangCode): Promise<string> {
+async function translateChunk(input: string, from: LangCode, to: LangCode, budget: Budget): Promise<string> {
   if (from === to) return input;
-  const reply = await postJson("/translate", {
-    model: "sarvam-translate:v1",
-    mode: "formal",
-    input,
-    source_language_code: from,
-    target_language_code: to,
-  });
+  // One unit per ~1,000 characters of input, at least one.
+  const units = Math.max(1, Math.ceil([...input].length / 1000));
+  const reply = await (await send("/translate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "sarvam-translate:v1",
+      mode: "formal",
+      input,
+      source_language_code: from,
+      target_language_code: to,
+    }),
+  }, { budget, units })).json();
   if (typeof reply?.translated_text !== "string" || !reply.translated_text.trim()) throw badReply();
   return reply.translated_text.trim();
 }
 
-/** Translates a passage. Translate sometimes adds an item of its own to a list, so a reply with other lines than the passage is done again line by line. */
-async function translateLines(core: string, from: LangCode, to: LangCode): Promise<string> {
-  const whole = withMarkers(core, await translateChunk(core, from, to));
-  if (lineCount(whole) === lineCount(core)) return whole;
-  const lines = core.split("\n").map(async (line) => (line.trim() ? withMarkers(line, (await translateChunk(line, from, to)).replace(/\s*\n\s*/g, " ")) : line));
-  return (await Promise.all(lines)).join("\n");
+/** A passage as blocks of at most `per` non-empty lines, empty lines riding along with their block. */
+function lineBlocks(core: string, per: number): string[] {
+  const blocks: string[] = [];
+  let block: string[] = [];
+  let filled = 0;
+  for (const line of core.split("\n")) {
+    block.push(line);
+    if (line.trim()) filled += 1;
+    if (filled >= per) {
+      blocks.push(block.join("\n"));
+      block = [];
+      filled = 0;
+    }
+  }
+  if (block.length) blocks.push(block.join("\n"));
+  return blocks;
 }
 
-export async function translateDraft({ title, body }: Draft, to: LangCode): Promise<Draft> {
+/** A list short enough that redoing it line by line stays bounded. */
+const MAX_SINGLE_LINES = 12;
+
+/** Translates a passage. Translate sometimes adds an item of its own to a list, so a reply with other lines than the passage is done again — in small blocks, never one call per line. */
+async function translateLines(core: string, from: LangCode, to: LangCode, budget: Budget): Promise<string> {
+  const whole = withMarkers(core, await translateChunk(core, from, to, budget));
+  if (lineCount(whole) === lineCount(core)) return whole;
+  if (lineCount(core) <= MAX_SINGLE_LINES) {
+    const lines = await pool(core.split("\n"), budget.concurrent, async (line) =>
+      line.trim() ? withMarkers(line, (await translateChunk(line, from, to, budget)).replace(/\s*\n\s*/g, " ")) : line);
+    return lines.join("\n");
+  }
+  // Long passages are redone a block at a time, in order. A block whose reply still doesn't pair
+  // up is left as it came back rather than retried forever; the drift is shown to the reader.
+  const blocks = lineBlocks(core, 8);
+  const made: string[] = [];
+  for (const block of blocks) made.push(withMarkers(block, await translateChunk(block, from, to, budget)));
+  return made.join("\n");
+}
+
+/** What one open draft's translation may spend. Calls bind first: the batching fallback for a
+    6,000-character draft ends near 25 calls and 50 units, and retries may spend the rest. */
+export const TRANSLATE_BUDGET = { calls: 40, units: 60, concurrent: 3, ms: 50_000 };
+
+export async function translateDraft({ title, body }: Draft, to: LangCode, spend?: Budget): Promise<Draft> {
+  const budget = spend ?? new Budget(TRANSLATE_BUDGET);
   // Taken from the text, because a wrong source language comes back as English without an error.
   const from = writtenIn(body);
-  const parts = chunks(body, 1800).map(async (chunk) => {
+  const parts = await pool(chunks(body, 1800), budget.concurrent, async (chunk) => {
     const core = chunk.trim();
     if (!core) return chunk;
     const start = chunk.indexOf(core);
-    const text = await translateLines(core, from, to);
+    const text = await translateLines(core, from, to, budget);
     return chunk.slice(0, start) + text + chunk.slice(start + core.length);
   });
-  const [heading, ...texts] = await Promise.all([translateChunk(title, writtenIn(title), to), ...parts]);
-  return { title: heading, body: texts.join("") };
+  const heading = await translateChunk(title, writtenIn(title), to, budget);
+  return { title: heading, body: parts.join("") };
 }
 
 // --- Bulbul ---
@@ -275,6 +364,7 @@ export const VOICES: Record<LangCode, string> = {
 export async function speak(text: string, lang: LangCode): Promise<Buffer<ArrayBuffer>> {
   const reply = await postJson("/text-to-speech", { model: "bulbul:v4-flash", text, language_code: lang, speaker: VOICES[lang] });
   const wav = Buffer.from(String(reply?.audios?.[0] ?? ""), "base64");
-  if (wav.toString("latin1", 0, 4) !== "RIFF" || wav.toString("latin1", 8, 12) !== "WAVE") throw badReply();
+  // A header that only claims to be sound plays as silence or noise; the chunks must add up.
+  if (!soundWav(wav)) throw badReply();
   return wav;
 }

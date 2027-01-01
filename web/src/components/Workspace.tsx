@@ -6,8 +6,8 @@ import { FileIcon } from "./icons";
 import { Light } from "./Light";
 import { Pane } from "./Pane";
 import { Rail } from "./Rail";
-import { APPROVE_STEP, markTourSeen, Tour, TOUR_EVENT, tourSeen } from "./Tour";
-import { useMarrow } from "./useMarrow";
+import { useMarrow, type Marrow } from "./useMarrow";
+import { APPROVE_STEP, Tour, TOUR_EVENT, markTourSeen, tourSeen } from "./Tour";
 
 /** How long a first-time visitor looks at the workspace before the tour opens. Scrolling past it doesn't count. */
 const TOUR_DELAY_MS = 600;
@@ -93,6 +93,7 @@ export function Workspace() {
         }}
       >
         <Rail marrow={marrow} />
+        <ConsentLine consented={marrow.consented} agree={marrow.agree} revoke={marrow.revoke} />
         <div className="flex min-h-0 min-w-0 flex-col max-lg:h-[min(720px,86svh)]">
           {open ? <Pane key={open.id} item={open} marrow={marrow} /> : <Composer marrow={marrow} file={file} setFile={setFile} />}
         </div>
@@ -106,5 +107,32 @@ export function Workspace() {
         Files and recordings go to Sarvam to be read. This page doesn&rsquo;t store them, and closing it clears everything. It runs the Mac app&rsquo;s prompts and models from a web server, so it can&rsquo;t touch the files on your computer. The samples are made up.
       </p>
     </section>
+  );
+}
+
+/** What leaves the device and why, and the switch that controls it. Shown until the reader
+    agrees, and always available to take the agreement back. */
+function ConsentLine({ consented, agree, revoke }: { consented: boolean; agree: () => void; revoke: () => void }) {
+  if (consented) {
+    return (
+      <p className="shrink-0 px-4 pb-2 text-small text-muted">
+        Uploads allowed. The text, file or recording you hand over goes to Sarvam&apos;s cloud to be read and drafted;
+        this preview keeps nothing on disk.{" "}
+        <button type="button" onClick={revoke} className="t-press underline underline-offset-2 hover:text-bone">
+          Revoke
+        </button>
+      </p>
+    );
+  }
+  return (
+    <div className="shrink-0 px-4 pb-2 text-small">
+      <p className="text-pretty text-muted">
+        Before anything is uploaded: the words, file or recording you hand over go to Sarvam&apos;s cloud AI services to be read
+        and drafted. This preview stores nothing on disk, and the queue lives only in this tab. Nothing is sent until you agree.
+      </p>
+      <button type="button" onClick={agree} className="t-press mt-1 h-10 rounded-control bg-control px-4 hover:bg-control-hover">
+        I understand - allow uploads
+      </button>
+    </div>
   );
 }

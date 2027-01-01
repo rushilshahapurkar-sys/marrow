@@ -1,13 +1,8 @@
 /// Holds dated lists to the document they came from: calendar order, and no date lost. The model is
-/// told to do both, but with reasoning off it often sorts 28 February before 31 January and skips a date.
+/// told to do both, but with reasoning off it often sorts 28 February before 31 January and skips a
+/// date. The reading itself — what counts as a certain date and why a token isn't one — is
+/// `date_read`'s, shared with the exports so a list and a calendar agree on what is certain.
 namespace marrow
-
-priv const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-priv const MONTH_NAMES: [str; 12] = [
-    "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
-]
-/// Sorts after every real date.
-priv const NO_DATE: u64 = 99_999_999
 
 /// The longest date range that opens an item, as in "28 September 2027 to 12 December 2027".
 priv const MAX_LEAD: u64 = 40
@@ -83,6 +78,48 @@ priv fn sentences(document: str) -> Vec<str> {
     found
 }
 
+/// Every certain date in `text` as yyyymmdd, in reading order. A range counts as its first day, and
+/// only readings the source states certainly count — the same rule the exports use, so a list never
+/// gains a date the calendar would refuse.
+/// Every certain date `text` states, in reading order. Shared with the trust corpus, which checks
+/// a whole document against the dates a person read out of it.
+pub fn dates_in(text: str) -> Vec<u64> {
+    let words = words_of(text)
+    let dates: Vec<u64> = []
+    for i in 0..words.len() {
+        let month = month_number(words[i])
+        if month == 0 { continue }
+        let year = year_near(words, i)
+        let day = if i > 0 { first_day(words, i - 1) } else { 0u64 }
+        let day = if day > 0 { day } else { number_at(words, i + 1, 31) }
+        if year > 0 && day > 0 && day <= days_in_month(month, year) { dates.push(year * 10_000 + month * 100 + day) }
+    }
+    for i in 0..words.len() {
+        let key = numeric_date_at(words, i)
+        if key != NO_DATE { dates.push(key) }
+    }
+    dates
+}
+
+/// The unambiguous three-number date at `i`, or `NO_DATE`. Ambiguous orders and impossible days are
+/// refused here without being reported: this is list bookkeeping, and `read_date` says why.
+priv fn numeric_date_at(words: [str], i: u64) -> u64 {
+    if i + 2 >= words.len() { return NO_DATE }
+    let a = number_at(words, i, 31)
+    let b = number_at(words, i + 1, 31)
+    let year = number_at(words, i + 2, MAX_YEAR)
+    if year < MIN_YEAR || a == 0 || b == 0 { return NO_DATE }
+    if a > 12 && b <= 12 {
+        if a > days_in_month(b, year) { return NO_DATE }
+        year * 10_000 + b * 100 + a
+    } else if b > 12 && a <= 12 {
+        if b > days_in_month(a, year) { return NO_DATE }
+        year * 10_000 + a * 100 + b
+    } else {
+        NO_DATE
+    }
+}
+
 /// Sorts every Markdown list in `text` where two items open with a date or most items name one. Items with no date go last, and
 /// numbered lists keep their numbers in order. Everything else is left as it is.
 pub fn sort_dated_lists(text: str) -> str {
@@ -139,90 +176,8 @@ priv fn sort_one_list(lines: [str], from: u64, mut out: Vec<str>) -> u64 {
 }
 
 /// Length of a top-level list marker with its space, such as `- ` or `12. `, or 0.
-priv fn marker_len(line: str) -> u64 {
+pub fn marker_len(line: str) -> u64 {
     if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") { return 2 }
     let digits = std.text.skip_bytes(line, 0, { b => std.text.is_ascii_digit(b) })
     if digits > 0 && (std.text.matches_at(line, digits, ". ") || std.text.matches_at(line, digits, ") ")) { digits + 2 } else { 0 }
-}
-
-/// The first full date in `text` as yyyymmdd, or `NO_DATE`. A range counts as its first day.
-pub fn date_key(text: str) -> u64 {
-    let dates = dates_in(text)
-    if dates.is_empty() { NO_DATE } else { dates[0] }
-}
-
-/// Every full date in `text` as yyyymmdd, in reading order.
-// shortcut: English month names with a year only, add other forms when documents need them.
-priv fn dates_in(text: str) -> Vec<u64> {
-    let words = words_of(text)
-    let dates: Vec<u64> = []
-    for i in 0..words.len() {
-        let month = month_number(words[i])
-        if month == 0 { continue }
-        let year = year_near(words, i)
-        let day = if i > 0 { first_day(words, i - 1) } else { 0u64 }
-        if day == 0 { day = number_at(words, i + 1, 31) }
-        if year > 0 && day > 0 { dates.push(year * 10_000 + month * 100 + day) }
-    }
-    dates
-}
-
-/// The day before a month name, or the first of two in "22 and 23 January".
-priv fn first_day(words: [str], at: u64) -> u64 {
-    let day = number_at(words, at, 31)
-    if day == 0 || at < 2 || !is_joiner(words[at - 1]) { return day }
-    let earlier = number_at(words, at - 2, 31)
-    if earlier > 0 && earlier < day { earlier } else { day }
-}
-
-/// The year in "5 May 2027", "May 5, 2027" or "5 May to 9 June 2027", where `at` is the first month.
-priv fn year_near(words: [str], at: u64) -> u64 {
-    let end_month: u64 = 0
-    for ahead in [1u64, 2, 3, 4] {
-        let year = number_at(words, at + ahead, 2199)
-        // "30 December to 2 January 2028" starts in 2027.
-        if year >= 1900 { return if end_month > 0 && end_month < month_number(words[at]) { year - 1 } else { year } }
-        if at + ahead >= words.len() { return 0 }
-        let word = words[at + ahead]
-        if month_number(word) > 0 { end_month = month_number(word) }
-        if !is_joiner(word) && month_number(word) == 0 && number_at(words, at + ahead, 31) == 0 { return 0 }
-    }
-    0
-}
-
-priv fn is_joiner(word: str) -> bool { word == "to" || word == "and" || word == "until" }
-
-priv fn month_number(word: str) -> u64 {
-    for i in 0..12 { if word == MONTHS[i] || word == MONTH_NAMES[i] { return i + 1 } }
-    if word == "sept" { 9 } else { 0 }
-}
-
-/// The number at `at`, with or without "st", "nd", "rd" or "th", or 0 if there is none up to `max`.
-priv fn number_at(words: [str], at: u64, max: u64) -> u64 {
-    if at >= words.len() { return 0 }
-    let word = words[at]
-    let digits = std.text.skip_bytes(word, 0, { b => std.text.is_ascii_digit(b) })
-    if digits == 0 || digits > 4 { return 0 }
-    let rest = word[digits..word.len()]
-    if !rest.is_empty() && rest != "st" && rest != "nd" && rest != "rd" && rest != "th" { return 0 }
-    let n = std.text.parse_u64(word[0..digits]) catch { std.Malformed { .. } | std.Overflow { .. } => return 0 }
-    if n <= max { n } else { 0 }
-}
-
-/// Lowercase runs of ASCII letters and digits, with a dash read as "to".
-priv fn words_of(dashed: str) -> Vec<str> {
-    let text = dashed.replace("-", " to ").replace("\u{2013}", " to ")
-    let words: Vec<str> = []
-    let word = ""
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if b < 128 && std.text.is_ascii_alnum(b) {
-            word.push_byte(std.text.ascii_lower(b))
-        } else if !word.is_empty() {
-            words.push(word.clone())
-            word.clear()
-        }
-    }
-    if !word.is_empty() { words.push(move word) }
-    words
 }

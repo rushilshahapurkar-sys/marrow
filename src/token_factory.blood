@@ -15,7 +15,7 @@ pub shareable service TokenFactory {
 }
 
 pub layer TokenFactoryLive(key: str, model_id: str): TokenFactory
-    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, Consent, Budget }
 {
     fn model() -> str { model_id.clone() }
     fn complete(body: str) -> str fails { AppError } { decode_reply(send_for_text(json_post(key, CHAT_URL, body)?)?)? }

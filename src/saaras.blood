@@ -16,7 +16,7 @@ pub shareable service Saaras {
     fn transcribe(data: [u8], mime: str) -> str fails { AppError };
 }
 
-pub layer SaarasLive(key: str): Saaras needs { http.Client, std.sys.Clock } {
+pub layer SaarasLive(key: str): Saaras needs { http.Client, std.sys.Clock, Consent, Budget } {
     fn transcribe(data: [u8], mime: str) -> str fails { AppError } { run_transcription(key, data, mime)? }
 }
 
@@ -40,7 +40,8 @@ pub fn decode_transcript(reply: str) -> str fails { AppError } {
     text
 }
 
-priv fn run_transcription(key: str, data: [u8], mime: str) -> str needs { http.Client, std.sys.Clock } fails { AppError } {
+priv fn run_transcription(key: str, data: [u8], mime: str) -> str needs { http.Client, std.sys.Clock, Consent, Budget } fails { AppError } {
+    require_consent()?
     let boundary = form_boundary(data)
     let form = upload_form(data, boundary, [("model", SAARAS_MODEL), ("mode", "transcribe")], mime)
     let reply = send_for_text(with_key(upload_request(LISTEN_URL, move form, boundary)?, key)?) catch {
@@ -82,7 +83,7 @@ priv struct BatchFile { state: str, error_message: Option<str>, outputs: Option<
 @derive(std.Json)
 priv struct BatchState { job_state: str, error_message: Option<str>, job_details: Option<Vec<BatchFile>> }
 
-priv fn transcribe_long(key: str, data: [u8], mime: str) -> str needs { http.Client, std.sys.Clock } fails { AppError } {
+priv fn transcribe_long(key: str, data: [u8], mime: str) -> str needs { http.Client, std.sys.Clock, Consent, Budget } fails { AppError } {
     let wanted = NewJob { job_parameters: JobParameters { model: SAARAS_MODEL, mode: "transcribe", language_code: "unknown" } }
     let job_id = decode_job_id(send_for_text(json_post(key, BATCH_URL, std.json.encode(wanted))?)?)?
     let files = std.json.encode(JobFiles { job_id: job_id.clone(), files: [BATCH_NAME] })
@@ -94,7 +95,7 @@ priv fn transcribe_long(key: str, data: [u8], mime: str) -> str needs { http.Cli
     let asked = std.json.encode(JobFiles { job_id: job_id.clone(), files: [output.clone()] })
     let finished = send_for_text(json_post(key, "$BATCH_URL/download-files", asked)?)?
     let ready = std.json.decode<DownloadLinks>(finished) catch { e => fail bad_reply(e) }
-    decode_transcript(send_for_text(plain_get(signed_link(ready.download_urls, output)?)?)?)?
+    decode_transcript(send_for_text(plain_get_signed(signed_link(ready.download_urls, output)?)?)?)?
 }
 
 /// A link that carries its own permission, so the key is never sent to it.
@@ -104,8 +105,9 @@ priv fn signed_link(links: Map<str, SignedLink>, name: str) -> str fails { AppEr
 }
 
 /// The job reads the file by this type. With another one, MP3 and M4A come back as an empty transcript.
-priv fn send_recording(url: str, data: [u8], mime: str) needs { http.Client } fails { AppError } {
-    let req = http.ClientRequest.put(url)
+priv fn send_recording(url: str, data: [u8], mime: str) needs { http.Client, Budget } fails { AppError } {
+    charge_bytes()?
+    let req = http.ClientRequest.put(allowed_signed(url)?)
         .with_bytes_body(std.slice.to_vec(data))
         .with_timeout(http.ClientTimeout { headers_ms: UPLOAD_TIMEOUT_MS, total_ms: UPLOAD_TIMEOUT_MS })
         .with_header("Content-Type", mime) catch { _ => fail AppError.Transport { detail: "invalid header" } }
@@ -113,7 +115,7 @@ priv fn send_recording(url: str, data: [u8], mime: str) needs { http.Client } fa
 }
 
 /// Returns the name of the job's result once there is one.
-priv fn wait_for_batch(key: str, job_id: str) -> str needs { http.Client, std.sys.Clock } fails { AppError } {
+priv fn wait_for_batch(key: str, job_id: str) -> str needs { http.Client, std.sys.Clock, Budget } fails { AppError } {
     for _ in 0..MAX_POLLS {
         std.time.sleep(std.time.seconds(POLL_SECONDS))
         let reply = get_patiently(key, "$BATCH_URL/$job_id/status")?

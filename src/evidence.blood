@@ -1,0 +1,422 @@
+/// What the source document actually supports about a draft, stated honestly. A segment is a
+/// paragraph of the extracted text, counted from zero; nothing here invents page numbers, page
+/// ranges or confidence scores, because the extract carries none. An action whose words overlap
+/// with a source passage is "relevant" — the passage discusses something related — but that is
+/// not the same as "verified": each amount, date and identifier the action names must appear
+/// verbatim in the source before the claim is verified, and a word overlap alone never proves an
+/// entire obligation. Mirrors web/src/lib/evidence.ts.
+namespace marrow
+
+pub struct Segment { pub index: u64, pub text: str }
+
+pub struct ActionEvidence {
+    pub what: str,
+    /// The action's words overlap with some source passage (≥2 significant words), or its clear
+    /// date appears in a supporting passage. This is passage relevance, not factual verification.
+    pub relevant: bool,
+    /// Whether every amount, identifier and certain date the action names appears verbatim in the
+    /// source. A relevant action with a wrong amount, a wrong date or a wrong reference is not
+    /// verified. A date "appears" when the source states the same day certainly — the system
+    /// checks that the date is in the source, not that it is semantically correct in context.
+    pub facts_verified: bool,
+    /// Source segments whose words overlap with this action, best first.
+    pub segments: Vec<Segment>,
+    /// The dates the action names, certain ones only, as yyyymmdd.
+    pub dates: Vec<u64>,
+    /// Which of the action's dates appear as certain dates in the source. A date the source does
+    /// not state is exactly the kind of mismatch this must catch.
+    pub dates_verified: Vec<bool>,
+    /// Money amounts the action names, as written (never normalized).
+    pub amounts: Vec<str>,
+    /// Which of the action's amounts appear verbatim in the extract. An amount the source
+    /// doesn't contain is exactly the invented detail this exists to catch.
+    pub amounts_verified: Vec<bool>,
+    /// Account, form or reference identifiers the action names (Form B, A/c 4471, ID 88231).
+    pub identifiers: Vec<str>,
+}
+
+/// The extracted text as paragraph segments, in reading order, without invented pages. A table
+/// row ends a paragraph the way the web reader sees it; tags become one space; runs of spaces
+/// fold to one.
+///
+/// Blank lines separate paragraphs when the extract has them. An extract with no blank line at
+/// all — a PDF page read line by line — would otherwise be a single segment, and against one
+/// segment "the source covers this" means almost nothing: any two shared words anywhere in the
+/// document read as coverage, and a date from the top of the page can vouch for a line at the
+/// bottom. Each line then counts as a passage of its own. Splitting a soft-wrapped sentence
+/// makes support stricter, never looser, which is the safe direction for a reader checking
+/// whether a draft is true.
+pub fn source_segments(extract: str) -> Vec<Segment> {
+    let rows = extract.replace("</tr>", "\n\n")
+    let blocks = if rows.contains("\n\n") { rows.split("\n\n") } else { rows.split("\n") }
+    let out: Vec<Segment> = []
+    let index: u64 = 0
+    for block in blocks {
+        let flat = block.replace("\n", " ")
+        let no_tags = ev_strip_tags(flat)
+        let text = ev_fold_spaces(no_tags).trim()
+        if text.is_empty() { continue }
+        out.push(Segment { index, text })
+        index += 1
+    }
+    out
+}
+
+/// Every `<...>` span becomes one space; an unclosed `<` stays as it is, as the web's
+/// `/<[^>]*>/g` leaves it. Iterates over Unicode scalars, not bytes, so Devanagari and other
+/// multi-byte characters survive intact.
+priv fn ev_strip_tags(text: str) -> str {
+    let out = ""
+    let chars = ev_scalars_of(text)
+    let at: u64 = 0
+    while at < chars.len() {
+        if chars[at] == 60 {
+            let close = ev_find_char(chars, at + 1, 62)
+            if close is .Some(end) {
+                out.push(" ")
+                at = end + 1
+                continue
+            }
+        }
+        out.push_scalar(chars[at])
+        at += 1
+    }
+    out
+}
+
+priv fn ev_find_char(chars: Vec<std.text.Char>, from: u64, want: u32) -> Option<u64> {
+    for i in from..chars.len() {
+        if chars[i] == want { return .Some(i) }
+    }
+    .None
+}
+
+/// Runs of two or more spaces fold to one.
+priv fn ev_fold_spaces(text: str) -> str {
+    let out = ""
+    let spaced = false
+    for c in text.chars() {
+        if c == 32 {
+            if spaced { continue }
+            spaced = true
+        } else {
+            spaced = false
+        }
+        out.push_char(c)
+    }
+    out
+}
+
+/// The words that tell one line apart, lower-cased and significant only: runs of ASCII letters,
+/// digits or Devanagari, three characters or more, not bare numbers.
+priv fn ev_tokens_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        let n: u32 = c
+        let lower = if n >= 65 && n <= 90 { n + 32 } else { n }
+        if (lower >= 97 && lower <= 122) || (lower >= 48 && lower <= 57) || (lower >= 0x0900 && lower <= 0x097F) {
+            word.push_scalar(lower)
+        } else if !word.is_empty() {
+            ev_keep_word(mut out, word)
+            word = ""
+        }
+    }
+    if !word.is_empty() { ev_keep_word(mut out, word) }
+    out
+}
+
+priv fn ev_keep_word(mut out: Vec<str>, move word: str) {
+    if word.len() < 3 { return }
+    let digits_only = true
+    for c in word.chars() {
+        if c < 48 || c > 57 { digits_only = false }
+    }
+    if digits_only { return }
+    out.push(word)
+}
+
+/// How many of `line`'s significant words appear in `text`'s. Common structural words (the,
+/// and, for, was, not, per, …) are excluded so a date in an unrelated paragraph cannot alone
+/// create a false overlap.
+priv fn ev_overlap_count(line: str, text: str) -> u64 {
+    let have = ev_tokens_of(text)
+    let hits: u64 = 0
+    for word in ev_tokens_of(line) {
+        if ev_is_stopword(word) { continue }
+        if have.contains(word) { hits += 1 }
+    }
+    hits
+}
+
+priv fn ev_is_stopword(word: str) -> bool {
+    word == "the" || word == "and" || word == "for" || word == "are" || word == "was" || word == "not" || word == "but" || word == "per" || word == "via" || word == "all" || word == "any" || word == "can" || word == "its" || word == "our" || word == "out" || word == "who" || word == "how" || word == "why" || word == "did" || word == "yet" || word == "too" || word == "own" || word == "has" || word == "had" || word == "his" || word == "her" || word == "she"
+}
+
+/// Every dated, sourced action line of a draft, with the evidence the extract holds for it.
+/// Draft lines whose words the source never supports are listed too, marked unverified — a
+/// draft can be wrong, and the reader sees that rather than a confident lie.
+pub fn evidence_for(draft: str, extract: str) -> Vec<ActionEvidence> {
+    let segments = source_segments(extract)
+    // Every certain date the source states, so a draft date can be checked against it.
+    let source_dates = dates_in(extract)
+    let out: Vec<ActionEvidence> = []
+    for line in draft.split("\n") {
+        let clean = line.trim()
+        let skip = marker_len(clean)
+        if skip == 0 { continue }
+        let what = clean[skip..clean.len()].clone().trim()
+        let dates: Vec<u64> = []
+        for key in dates_in(what) {
+            if !dates.contains(key) { dates.push(key) }
+        }
+        let dates_verified: Vec<bool> = []
+        for key in dates {
+            dates_verified.push(source_dates.contains(key))
+        }
+        let amounts = ev_amounts_in(what)
+        let amounts_verified: Vec<bool> = []
+        for amount in amounts {
+            amounts_verified.push(extract.contains(amount))
+        }
+        let identifiers = ev_identifiers_in(what)
+        let dated = dates.len() > 0 && ev_dated_in_supporting(segments, dates[0], what)
+        let ranked = ev_rank_segments(what, segments)
+        let relevant = ranked.len() > 0 || dated
+        // Facts are verified only when every named amount, identifier and date appears in the
+        // source. A date "appears" when the source states the same day certainly — this checks
+        // that the date is in the source, not that it is semantically correct in context, which
+        // the system cannot determine. Word overlap alone never proves an entire obligation.
+        let all_amounts_ok = amounts.is_empty() || amounts_verified.all { ok => ok }
+        let all_refs_ok = identifiers.all { id => extract.contains(id) }
+        let all_dates_ok = dates.is_empty() || dates_verified.all { ok => ok }
+        let facts_verified = relevant && all_amounts_ok && all_refs_ok && all_dates_ok
+        out.push(ActionEvidence {
+            what,
+            relevant,
+            facts_verified,
+            segments: ranked,
+            dates,
+            dates_verified,
+            amounts,
+            amounts_verified,
+            identifiers,
+        })
+    }
+    out
+}
+
+/// The segments whose words cover at least two of the action's significant words, best first,
+/// at most three.
+priv fn ev_rank_segments(what: str, segments: Vec<Segment>) -> Vec<Segment> {
+    let ranked: Vec<Ranked> = []
+    for segment in segments {
+        let score = ev_overlap_count(what, segment.text)
+        if score < 2 { continue }
+        ranked.insert_top_k(Ranked { segment: segment.clone(), score }, 3, { a, b => a.score > b.score })
+    }
+    let out: Vec<Segment> = []
+    for got in ranked { out.push(got.segment.clone()) }
+    out
+}
+
+priv struct Ranked { segment: Segment, score: u64 }
+
+/// Whether the action's first clear date appears in a segment that also shares at least two
+/// significant content words with the action — so a date in an unrelated paragraph never alone
+/// supports an obligation.
+priv fn ev_dated_in_supporting(segments: Vec<Segment>, want: u64, what: str) -> bool {
+    for segment in segments {
+        for key in dates_in(segment.text) {
+            if key == want && ev_overlap_count(what, segment.text) >= 2 { return true }
+        }
+    }
+    false
+}
+
+// --- The money and identifier scanners, the web regexes read one character at a time. ---
+
+/// The scalars of `text`, so a matcher can look ahead one character at a time.
+priv fn ev_scalars_of(text: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in text.chars() { out.push(c) }
+    out
+}
+
+/// Joins `chars[from..to]` back into text.
+priv fn ev_scalars_text(chars: Vec<std.text.Char>, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to { let c: u32 = chars[i]; out.push_scalar(c) }
+    out
+}
+
+/// The ev_lowered scalars of `word` at `at`, when they all fit; answers where they end.
+/// Both the keyword and the text are lowercased, so "Rs." matches keyword "rs." and "Form"
+/// matches keyword "form".
+priv fn ev_word_at(chars: Vec<std.text.Char>, at: u64, word: str) -> Option<u64> {
+    let i = at
+    for c in word.chars() {
+        if i >= chars.len() { return .None }
+        let n: u32 = c
+        let want = if n >= 65 && n <= 90 { n + 32 } else { n }
+        let have: u32 = chars[i]
+        let have_lower = if have >= 65 && have <= 90 { have + 32 } else { have }
+        if have_lower != want { return .None }
+        i += 1
+    }
+    .Some(i)
+}
+
+priv fn ev_skip_one_space(chars: Vec<std.text.Char>, at: u64) -> u64 {
+    if at < chars.len() && chars[at] == 32 { at + 1 } else { at }
+}
+
+priv fn ev_is_digit(c: u32) -> bool { c >= 48 && c <= 57 }
+
+/// `\d[\d,]*` with at least `min_run` characters in the leading run, then an optional fraction
+/// that only counts when a digit follows the dot.
+priv fn ev_number_at(chars: Vec<std.text.Char>, at: u64, min_run: u64) -> Option<u64> {
+    if at >= chars.len() || !ev_is_digit(chars[at]) { return .None }
+    let end = at + 1
+    loop {
+        if end >= chars.len() { break }
+        let d = chars[end]
+        if ev_is_digit(d) || d == 44 { end += 1 } else { break }
+    }
+    if end - at < min_run { return .None }
+    if end + 1 < chars.len() && chars[end] == 46 && ev_is_digit(chars[end + 1]) {
+        end += 1
+        loop {
+            if end >= chars.len() { break }
+            if ev_is_digit(chars[end]) { end += 1 } else { break }
+        }
+    }
+    .Some(end)
+}
+
+/// One money amount at `at`, as the web's amount regex reads it: `Rs. 1,870`, `₹750`,
+/// `1,870 rupees`. Answers where the match ends, or nothing.
+priv fn ev_amount_at(chars: Vec<std.text.Char>, at: u64) -> Option<u64> {
+    for keyword in ["rs.", "rs", "₹", "inr"] {
+        let .Some(after_key) = ev_word_at(chars, at, keyword) else { continue }
+        let after_space = ev_skip_one_space(chars, after_key)
+        let .Some(end) = ev_number_at(chars, after_space, 1) else { continue }
+        return .Some(end)
+    }
+    let .Some(after_num) = ev_number_at(chars, at, 3) else { return .None }
+    let after_space = ev_skip_one_space(chars, after_num)
+    let .Some(end) = ev_word_at(chars, after_space, "rupees") else {
+        return ev_word_at(chars, after_space, "रुपये")
+    }
+    .Some(end)
+}
+
+/// Every money amount in `text`, as written, each once, in reading order. The trailing comma of
+/// `Rs 7,500, by UPI` belongs to the sentence, not the number, so it comes off; a comma inside
+/// the digits (`1,870`) is followed by another digit and stays.
+priv fn ev_amounts_in(text: str) -> Vec<str> {
+    let chars = ev_scalars_of(text)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < chars.len() {
+        let .Some(end) = ev_amount_at(chars, at) else {
+            at += 1
+            continue
+        }
+        let made = ev_trim_amount(ev_scalars_text(chars, at, end))
+        if !out.contains(made) { out.push(made) }
+        at = end
+    }
+    out
+}
+
+/// `found` without a trailing comma or full stop, which belong to the sentence around the money.
+priv fn ev_trim_amount(found: str) -> str {
+    let out = found.trim()
+    while out.ends_with(",") || out.ends_with(".") {
+        out = out[0..out.len() - 1].clone().trim()
+    }
+    out
+}
+
+/// One identifier at `at`, as the web's identifier regex reads it: a keyword such as `Form` or
+/// `A/c`, one space, then a short reference run. The keyword must start a word — unchecked,
+/// `no` matched inside "enough" and `id` inside "outside", and the review printed those
+/// fragments as references the source supposedly holds. Answers where the match ends, or nothing.
+priv fn ev_identifier_at(chars: Vec<std.text.Char>, at: u64) -> Option<u64> {
+    if at > 0 && ev_is_keyword_char(ev_lowered(chars[at - 1])) { return .None }
+    for keyword in ["form", "a/c", "account", "id", "receipt", "ref.", "ref", "no.", "no"] {
+        let .Some(after_key) = ev_word_at(chars, at, keyword) else { continue }
+        let after_space = ev_skip_one_space(chars, after_key)
+        if after_space >= chars.len() { continue }
+        let first = chars[after_space]
+        if !ev_is_payload_char(ev_lowered(first)) { continue }
+        let end = after_space + 1
+        loop {
+            if end >= chars.len() { break }
+            if ev_is_payload_char(ev_lowered(chars[end])) { end += 1 } else { break }
+        }
+        if end - after_space - 1 > 23 { return .None }
+        return .Some(end)
+    }
+    .None
+}
+
+/// Whether the payload of a candidate reads as a reference rather than as the next word: a real
+/// one carries a number (`4471`, `2027/118`, `88231`) or is a single letter (`Form B`), while
+/// "form to the office" is neither. A longer alphabetic name is left out rather than guessed at.
+priv fn ev_looks_like_reference(matched: str) -> bool {
+    // The candidate is `keyword`, at most one space, then a run of payload characters, so
+    // dropping everything up to the last space leaves that run.
+    let run = matched.trim()
+    while run.ends_with(".") || run.ends_with(",") {
+        run = run[0..run.len() - 1].clone().trim()
+    }
+    let last_space: Option<u64> = .None
+    let at: u64 = 0
+    for c in run.chars() {
+        if c == 32 { last_space = .Some(at) }
+        at += 1
+    }
+    if last_space is .Some(space) { run = run[space + 1..run.len()].clone() }
+    if run.len() == 1 { return true }
+    for c in run.chars() {
+        let n: u32 = c
+        if n >= 48 && n <= 57 { return true }
+    }
+    false
+}
+
+priv fn ev_lowered(c: u32) -> u32 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+/// Whether `c` is part of a word that could hold a keyword: `enough` ends in one, and so does a
+/// reference run, so a keyword there is inside another word rather than standing on its own.
+priv fn ev_is_keyword_char(c: u32) -> bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 47
+}
+
+priv fn ev_is_payload_char(c: u32) -> bool {
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 47 || c == 46 || c == 45
+}
+
+/// Every identifier in `text`, as written with one trailing `.` or `,` taken off, each once,
+/// in reading order, with no prose fragments.
+priv fn ev_identifiers_in(text: str) -> Vec<str> {
+    let chars = ev_scalars_of(text)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < chars.len() {
+        let .Some(end) = ev_identifier_at(chars, at) else {
+            at += 1
+            continue
+        }
+        let made = ev_scalars_text(chars, at, end)
+        let cut = if made.ends_with(".") || made.ends_with(",") { made.len() - 1 } else { made.len() }
+        let keep = made[0..cut].clone().trim()
+        if ev_looks_like_reference(keep) && !out.contains(keep) { out.push(keep) }
+        at = end
+    }
+    out
+}

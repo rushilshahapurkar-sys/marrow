@@ -67,6 +67,42 @@ export function useMarrow() {
   const [translating, setTranslating] = useState<LangCode | null>(null);
   const [refining, setRefining] = useState(false);
   const [speaking, setSpeaking] = useState(false);
+  /** Upload consent: remembered per browser, revocable from the consent line in the workspace. */
+  const [consented, setConsented] = useState(() => {
+    try {
+      return localStorage.getItem("marrow.consent.v1") === "yes";
+    } catch {
+      return false;
+    }
+  });
+  function agree() {
+    setConsented(true);
+    setNotice("");
+    try {
+      localStorage.setItem("marrow.consent.v1", "yes");
+    } catch {}
+  }
+  function revoke() {
+    setConsented(false);
+    try {
+      localStorage.removeItem("marrow.consent.v1");
+    } catch {}
+    setNotice("Upload consent revoked. Nothing can leave the device until you agree again.");
+  }
+  /** Forgets one item: the queue entry, its draft, its extract and any stored recording go.
+      The preview keeps nothing on disk, so removing it from the queue removes everything. */
+  function forget(id: number) {
+    const item = items.find((t) => t.id === id);
+    if (!item || item.status === "working") return;
+    captures.current.delete(id);
+    stopSpeaking();
+    setItems((all) => all.filter((t) => t.id !== id));
+    if (openId === id) {
+      setOpenId(null);
+      setTab(0);
+    }
+    setNotice(`Forgot "${item.title}". Nothing about it remains in this preview.`);
+  }
   const nextId = useRef(1);
   const running = useRef(false);
   const settledAt = useRef(0);
@@ -106,9 +142,14 @@ export function useMarrow() {
     form.set("model", model);
     if (source) form.set("source", source);
     if (file) form.set("file", file);
-    const { title, body, extract } = await capture(form, tell);
+    const made = await capture(form, tell);
     settle();
-    patch(id, { status: "waiting", title, extract, artifact: artifactOf({ title, body }), target: targetOf(id, title) });
+    // What the reader should know about how complete the reading was, in one place.
+    const note = [
+      made.partial ? "Some pages of the document could not be read, so the draft may be missing work." : "",
+      made.clipped ? `Read the first ${made.clipped.kept.toLocaleString("en-IN")} of ${made.clipped.total.toLocaleString("en-IN")} characters; the rest was not used.` : "",
+    ].filter(Boolean).join(" ");
+    patch(id, { status: "waiting", title: made.title, extract: made.extract, artifact: artifactOf({ title: made.title, body: made.body }), target: targetOf(id, made.title), note });
   }
 
   /** What Pulse does with a new file in the Mac app: Prism decides, and only sure chores skip the queue. */
@@ -132,10 +173,15 @@ export function useMarrow() {
     patch(id, { status: "Sorted", kind: "move", by: `Pulse, ${sure}`, target: path, note: `Prism is ${sure} this is a chore, with no deadline and nobody waiting on it. Pulse puts it in ${folder} without asking.` });
   }
 
-  /** Starts a draft from words, a file or a recording. Returns whether it was taken, so a refused one can keep its text. */
+  /** Starts a draft from words, a file or a recording. Returns whether it was taken, so a refused one can keep its text.
+      Nothing is uploaded before the reader has said yes to what leaves the device. */
   function send(sent: Capture): boolean {
     const { text, file = null } = sent;
     if (running.current || (!text && !file)) return false;
+    if (!consented) {
+      setNotice("Nothing is uploaded until you agree to it - see the consent line above the queue.");
+      return false;
+    }
     if (file && file.size > MAX_FILE_BYTES && (text || sortOf(file.name).reader !== "none")) {
       setNotice("Files here can be 4 MB. The Mac app takes up to 100 MB.");
       return false;
@@ -273,7 +319,7 @@ export function useMarrow() {
 
   const undo = (id: number) => patch(id, (t) => ({ status: "Undone", target: `~/Downloads/${t.fileName}` }));
 
-  return { items, open, tab, model, busy, notice, translating, refining, changing, speaking, setTab, setModel, select, openSome, send, retry: work, update, takeBack, show, listen, stopSpeaking, decide, undo, say: setNotice };
+  return { items, open, tab, model, busy, notice, translating, refining, changing, speaking, consented, agree, revoke, forget, setTab, setModel, select, openSome, send, retry: work, update, takeBack, show, listen, stopSpeaking, decide, undo, say: setNotice };
 }
 
 export type Marrow = ReturnType<typeof useMarrow>;

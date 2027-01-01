@@ -21,7 +21,7 @@ pub shareable service DocAi {
     fn read_document(data: [u8]) -> str fails { AppError };
 }
 
-pub layer DocAiLive(key: str): DocAi needs { http.Client, std.sys.Clock } {
+pub layer DocAiLive(key: str): DocAi needs { http.Client, std.sys.Clock, Consent, Budget } {
     fn read_document(data: [u8]) -> str fails { AppError } { run_parse_job(key, data)? }
 }
 
@@ -49,7 +49,8 @@ priv struct ParsedDocument { partial: Option<bool>, pages: Vec<Page> }
 @derive(std.Json)
 priv struct JobResults { status: str, documents: Vec<ParsedDocument> }
 
-priv fn run_parse_job(key: str, data: [u8]) -> str needs { http.Client, std.sys.Clock } fails { AppError } {
+priv fn run_parse_job(key: str, data: [u8]) -> str needs { http.Client, std.sys.Clock, Consent, Budget } fails { AppError } {
+    require_consent()?
     let job_id = submit_job(key, data)?
     wait_for_job(key, job_id)?
     decode_results(get_patiently(key, "$JOBS_URL/$job_id/results")?)?
@@ -75,8 +76,9 @@ priv fn upload_form(data: [u8], boundary: str, fields: [(str, str)], mime: str) 
 /// A boundary made from the hash of `data`, so no file can contain its own.
 priv fn form_boundary(data: [u8]) -> str { std.enc.hex_32(std.hash.blake3(data)) }
 
-priv fn upload_request(url: str, move form: Vec<u8>, boundary: str) -> http.ClientRequest fails { AppError } {
-    http.ClientRequest.post(url)
+priv fn upload_request(url: str, move form: Vec<u8>, boundary: str) -> http.ClientRequest needs { Budget } fails { AppError } {
+    charge_bytes()?
+    http.ClientRequest.post(allowed(url)?)
         .with_bytes_body(move form)
         .with_timeout(http.ClientTimeout { headers_ms: UPLOAD_TIMEOUT_MS, total_ms: UPLOAD_TIMEOUT_MS })
         .with_header("Content-Type", "multipart/form-data; boundary=$boundary") catch {
@@ -85,7 +87,7 @@ priv fn upload_request(url: str, move form: Vec<u8>, boundary: str) -> http.Clie
 }
 
 /// Starts a job and returns its id. Never retried: a second request would be a second paid job.
-priv fn submit_job(key: str, data: [u8]) -> str needs { http.Client } fails { AppError } {
+priv fn submit_job(key: str, data: [u8]) -> str needs { http.Client, Budget } fails { AppError } {
     let boundary = form_boundary(data)
     decode_job_id(send_for_text(with_key(upload_request("$JOBS_URL/parse", parse_form(data, boundary), boundary)?, key)?)?)?
 }
@@ -101,15 +103,24 @@ priv fn decode_job_id(reply: str) -> str fails { AppError } {
     started.job_id.clone()
 }
 
-priv fn plain_get(url: str) -> http.ClientRequest fails { AppError } {
+priv fn plain_get(url: str) -> http.ClientRequest needs { Budget } fails { AppError } {
+    charge_call()?
     // Without this header results come gzipped, which `pkg/http` doesn't undo.
-    http.ClientRequest.get(url).with_max_response_bytes(MAX_RESULT_BYTES).with_header("Accept-Encoding", "identity") catch {
+    http.ClientRequest.get(allowed(url)?).with_max_response_bytes(MAX_RESULT_BYTES).with_header("Accept-Encoding", "identity") catch {
+        _ => fail AppError.Transport { detail: "invalid header" }
+    }
+}
+
+/// A GET to a signed link the batch API returned (no API key sent, so `allowed_signed` not `allowed`).
+priv fn plain_get_signed(url: str) -> http.ClientRequest needs { Budget } fails { AppError } {
+    charge_call()?
+    http.ClientRequest.get(allowed_signed(url)?).with_max_response_bytes(MAX_RESULT_BYTES).with_header("Accept-Encoding", "identity") catch {
         _ => fail AppError.Transport { detail: "invalid header" }
     }
 }
 
 /// Reads `url`, riding out dropped connections, 429 and 5xx unless they keep coming.
-priv fn get_patiently(key: str, url: str) -> str needs { http.Client, std.sys.Clock } fails { AppError } {
+priv fn get_patiently(key: str, url: str) -> str needs { http.Client, std.sys.Clock, Budget } fails { AppError } {
     let failures: u64 = 0
     loop {
         let got: Result<str, AppError> = try send_for_text(with_key(plain_get(url)?, key)?)
@@ -125,7 +136,7 @@ priv fn get_patiently(key: str, url: str) -> str needs { http.Client, std.sys.Cl
 }
 
 /// Returns once the job has results.
-priv fn wait_for_job(key: str, job_id: str) needs { http.Client, std.sys.Clock } fails { AppError } {
+priv fn wait_for_job(key: str, job_id: str) needs { http.Client, std.sys.Clock, Budget } fails { AppError } {
     for _ in 0..MAX_POLLS {
         std.time.sleep(std.time.seconds(POLL_SECONDS))
         if is_finished(get_patiently(key, "$JOBS_URL/$job_id/status")?)? { return }

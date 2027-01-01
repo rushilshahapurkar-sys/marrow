@@ -1,0 +1,36 @@
+namespace marrow
+
+/// Contract checks for the approved-draft Markdown serializer.
+test "the approved draft keeps its exact words under one heading" {
+    let made = md_for("Circular", "1. 15 January 2027: Pay\n\nSee the office.")
+    assert made.starts_with("# Circular\n\n")
+    assert made.contains("1. 15 January 2027: Pay")
+    assert made.ends_with("See the office.\n")
+}
+
+test "an empty body still names the draft" {
+    assert md_for("Only a title", "  ") == "# Only a title\n"
+}
+
+test "the title is trimmed once, not reformatted" {
+    assert md_for("  Padded  ", "x") == "# Padded\n\nx\n"
+}
+
+test "a line whose date is uncertain carries a note saying why" {
+    let made = md_for("Notice", "1. 01/02/2027: Pay\n2. 5 January: Form B\n3. Please reply")
+    // The words are untouched; one italic note follows each uncertain action.
+    assert made.contains("1. 01/02/2027: Pay\n   _Date not certain: day and month could be in either order._")
+    assert made.contains("2. 5 January: Form B\n   _Date not certain: the year is not stated._")
+    // Prose with no date token gets no note: there is nothing to explain.
+    assert made.contains("3. Please reply\n")
+}
+
+test "a certain date gets no note at all" {
+    let made = md_for("Notice", "1. 15 January 2027: Pay")
+    assert made == "# Notice\n\n1. 15 January 2027: Pay\n"
+}
+
+test "a draft whose text mentions an amount is not warned about" {
+    let made = md_for("Receipt", "1. Rs. 620 was paid in cash\n2. Thank you")
+    assert !made.contains("Date not certain")
+}

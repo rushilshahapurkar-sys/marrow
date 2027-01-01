@@ -35,24 +35,71 @@ function yearNear(words: string[], at: number): number {
   return 0;
 }
 
-/** Every full date in `text` as yyyymmdd, in reading order. */
-// shortcut: English month names with a year only, as in the Mac app.
-export function datesIn(text: string): number[] {
-  const words = text.replace(/[-–]/g, " to ").toLowerCase().match(/[a-z0-9]+/g) ?? [];
-  return words.flatMap((word, i) => {
-    const month = monthNumber(word);
-    if (!month) return [];
-    let day = numberAt(words[i - 1], 31);
-    // The first of two in "22 and 23 January".
-    const earlier = JOINERS.includes(words[i - 2]) ? numberAt(words[i - 3], 31) : 0;
-    if (day && earlier && earlier < day) day = earlier;
-    day ||= numberAt(words[i + 1], 31);
-    const year = yearNear(words, i);
-    return year && day ? [year * 10_000 + month * 100 + day] : [];
-  });
+/** What a date in text says: the day it lands on, and whether the written form is certain.
+    "01/02/2027" could be 1 February or 2 January; Marrow marks such a date instead of guessing
+    an obligation out of it. */
+export type Stated = { key: number; form: "clear" | "guess" };
+
+const leap = (year: number) => (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+
+/** Real calendar lengths, so "31 February" is a slip, not a date. */
+function daysInMonth(year: number, month: number): number {
+  const lengths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return month === 2 && leap(year) ? 29 : lengths[month - 1] ?? 0;
 }
 
-const dateKey = (text: string) => datesIn(text)[0] ?? NO_DATE;
+function valid(year: number, month: number, day: number): boolean {
+  return month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth(year, month);
+}
+
+/** Every date `text` names, in reading order. Word dates come first, then ISO and numeric ones;
+    order across the two scans is approximate, which sorting does not depend on. */
+export function stated(text: string): Stated[] {
+  const out: Stated[] = [];
+  const words = text.replace(/[-–—]/g, " to ").toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  words.forEach((word, i) => {
+    const month = monthNumber(word);
+    if (!month) return;
+    // Days before the month: "31 January", and both of "22 and 23 January".
+    const days: number[] = [];
+    const near = numberAt(words[i - 1], 31);
+    if (near) days.push(near);
+    if (JOINERS.includes(words[i - 2] ?? "")) {
+      const earlier = numberAt(words[i - 3], 31);
+      if (earlier && earlier !== near) days.push(earlier);
+    }
+    if (!days.length) {
+      const after = numberAt(words[i + 1], 31);
+      if (after) days.push(after);
+    }
+    const year = yearNear(words, i);
+    for (const day of days.toSorted((a, b) => a - b)) {
+      if (year && day && valid(year, month, day)) out.push({ key: year * 10_000 + month * 100 + day, form: "clear" });
+    }
+  });
+  for (const m of text.matchAll(/\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b/g)) {
+    const [year, month, day] = [Number(m[1]), Number(m[2]), Number(m[3])];
+    if (valid(year, month, day)) out.push({ key: year * 10_000 + month * 100 + day, form: "clear" });
+  }
+  for (const m of text.matchAll(/\b(\d{1,2})[/](\d{1,2})[/](\d{2,4})\b/g)) {
+    const first = Number(m[1]);
+    const second = Number(m[2]);
+    const given = Number(m[3]);
+    const year = given < 100 ? 2000 + given : given;
+    // Day-first when only one reading is possible; when both fit, mark it and read day-first.
+    const [day, month] = first > 12 ? [first, second] : second > 12 ? [second, first] : [first, second];
+    if (valid(year, month, day)) out.push({ key: year * 10_000 + month * 100 + day, form: first > 12 || second > 12 ? "clear" : "guess" });
+  }
+  return out;
+}
+
+/** Every full date in `text` as yyyymmdd, in reading order, certain or not. */
+export function datesIn(text: string): number[] {
+  return stated(text).map((s) => s.key);
+}
+
+/** The first date a passage is certain about, for sorting and list-shaping. */
+const dateKey = (text: string) => stated(text).find((s) => s.form === "clear")?.key ?? NO_DATE;
 const lead = (text: string) => text.slice(0, Math.max(text.indexOf(": "), 0));
 
 function sortOneList(lines: string[]): string[] {
@@ -114,20 +161,71 @@ const sentences = (document: string) =>
     .flatMap((block) => block.replaceAll("\n", " ").replace(/<[^>]*>/g, " ").split(SENTENCE_END))
     .map((s) => s.trim().replace(/ {2,}/g, " "));
 
-/** `draft` in calendar order, followed by the sentences of `document` whose dates it left out. */
+/** The words of a sentence that tell it apart from other sentences about the same date. */
+const tokens = (text: string): string[] =>
+  text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(" ")
+    .filter((w) => w.length > 2 && !MONTH_NAMES.includes(w) && !/^\d{4}$/.test(w))
+    .toSorted();
+
+/** Whether some line of the draft already holds this sentence's work: it names the date and uses
+    every word that tells the sentence apart. Two chores on one day are held apart. */
+function heldBy(draftLines: string[], sentence: string, key: number): boolean {
+  const want = tokens(sentence);
+  if (!want.length) return draftLines.some((line) => stated(line).some((s) => s.key === key));
+  return draftLines.some((line) => {
+    if (!stated(line).some((s) => s.key === key)) return false;
+    const have = new Set(tokens(line));
+    return want.every((w) => have.has(w));
+  });
+}
+
+/** `draft` in calendar order, followed by the document's work it left out, and any date of its
+    own the document never names. The draft's own words come first; the document's come back as
+    quotations, never as instructions to follow. */
 export function checkDates(draft: string, document: string): string {
   const sorted = sortDatedLists(withNumbers(draft));
-  if (sorted.split("\n").filter((l) => ITEM.test(l) && dateKey(l) !== NO_DATE).length < 2) return sorted;
-  const covered = new Set(datesIn(sorted));
-  const missed: { key: number; line: string }[] = [];
+  const lines = sorted.split("\n");
+  // A letter with no dated list holds nothing to check; a list with one date is still checked
+  // against the document.
+  if (!lines.some((l) => ITEM.test(l) && dateKey(l) !== NO_DATE)) return sorted;
+  const draftLines = lines.filter((l) => l && !l.startsWith("#"));
+  const missed: { key: number; sentence: string }[] = [];
   for (const sentence of sentences(document)) {
-    for (const key of datesIn(sentence)) {
-      if (covered.has(key)) continue;
-      covered.add(key);
-      missed.push({ key, line: `- ${sentence}` });
+    for (const s of stated(sentence)) {
+      // Each sentence is held on its own words, so two chores on one day stay apart.
+      if (s.form !== "clear") continue;
+      if (!heldBy(draftLines, sentence, s.key)) missed.push({ key: s.key, sentence });
     }
   }
-  if (!missed.length) return sorted;
-  const lines = new Set(missed.toSorted((a, b) => a.key - b.key).map((m) => m.line));
-  return `${sorted.trimEnd()}\n\n## Also in the document\n${[...lines].join("\n")}`;
+  const out: string[] = [sorted.trimEnd()];
+  const left = missed.toSorted((a, b) => a.key - b.key || a.sentence.localeCompare(b.sentence));
+  if (left.length) {
+    const shown = new Set<string>();
+    const quotes: string[] = [];
+    for (const m of left) {
+      // As a quotation, so no sentence in the document can pose as an instruction of ours.
+      const line = `> ${m.sentence.replace(/^[\s>#*+-]+/, "")}`;
+      if (shown.has(line)) continue;
+      shown.add(line);
+      quotes.push(line);
+    }
+    if (quotes.length) out.push(["## Also in the document", ...quotes].join("\n"));
+  }
+  const guessed = stated(sorted).filter((s) => s.form === "clear" && !sentences(document).some((sentence) => stated(sentence).some((d) => d.key === s.key)));
+  if (guessed.length) {
+    const shown = new Set<number>();
+    const lines: string[] = ["## Dates to check"];
+    for (const g of guessed) {
+      if (shown.has(g.key)) continue;
+      shown.add(g.key);
+      const day = g.key % 100;
+      const month = MONTH_NAMES[Math.floor((g.key % 10_000) / 100) - 1];
+      lines.push(`- ${day} ${month} ${Math.floor(g.key / 10_000)} is in the draft, but not in the document.`);
+    }
+    out.push(lines.join("\n"));
+  }
+  return out.length > 1 ? out.join("\n\n") : sorted;
 }

@@ -59,6 +59,12 @@ test "a stream cut off by the token limit is not a finished draft" {
     assert got == .Err(AppError.Incomplete { finish_reason: "length" })
 }
 
+test "a reply without a stop marker is not a finished draft either" {
+    let missing = REPLY_OK.replace("\"finish_reason\":\"stop\",", "\"finish_reason\":null,")
+    let got: Result<str, AppError> = try decode_reply(missing)
+    assert got.err() is .Some(AppError.Incomplete { finish_reason: "missing" })
+}
+
 test "malformed or empty replies are BadReply, not traps" {
     for reply in ["", "{\"choices\":", "{\"choices\":[]}", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":null}}]}"] {
         let got: Result<str, AppError> = try decode_reply(reply)
@@ -75,4 +81,47 @@ test "requests always turn reasoning off" {
     let draft = stream_request(MODEL_105B, "s", "u")
     assert draft.contains("\"reasoning_effort\":\"none\"")
     assert draft.contains("\"stream\":true")
+}
+
+// --- The transport boundary: where a request is allowed to go, and what must never be shown ---
+
+test "only the provider's own HTTPS host is allowed for a keyed request" {
+    assert allowed("https://api.sarvam.ai/v1/chat/completions")? == "https://api.sarvam.ai/v1/chat/completions"
+    // Anything else is refused before a request is built, so a mistyped or injected URL cannot
+    // carry the key anywhere.
+    for url in [
+        "https://api.sarvam.ai.evil.example/v1/x",
+        "http://api.sarvam.ai/v1/x",
+        "https://evil.example/api.sarvam.ai/v1/x",
+        "https://api.sarvam.ai@evil.example/v1/x",
+        "//api.sarvam.ai/v1/x",
+        "",
+    ] {
+        let refused: Result<str, AppError> = try allowed(url)
+        assert refused.err() is .Some(AppError.Transport { .. })
+    }
+}
+
+test "a signed batch link needs HTTPS, because it carries its own permission" {
+    // The Saaras batch API mints these links; their host is not the provider's own.
+    assert allowed_signed("https://storage.example/signed?token=x")? == "https://storage.example/signed?token=x"
+    for url in ["http://storage.example/signed?token=x", "ftp://storage.example/x", "storage.example/x"] {
+        let refused: Result<str, AppError> = try allowed_signed(url)
+        assert refused.err() is .Some(AppError.Transport { .. })
+    }
+}
+
+test "a key that cannot be a header value fails without being echoed" {
+    // A newline would end the header early, so the value is refused. The message must not repeat
+    // the value, because the value is the key.
+    let secret = "sk-test-0123456789\ninjected: x"
+    let refused: Result<http.ClientRequest, AppError> = try with_key(http.ClientRequest.post("https://api.sarvam.ai/v1/x"), secret)
+    match refused.err() {
+        .Some(AppError.Transport { detail }) => {
+            assert detail.contains("not a valid header value")
+            assert !detail.contains("sk-test")
+            assert !detail.contains("injected")
+        }
+        _ => assert false
+    }
 }

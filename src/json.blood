@@ -1,0 +1,182 @@
+namespace marrow
+
+/// Versioned JSON export of an approved draft. The approved words are carried exactly; dates in
+/// actions become `YYYY-MM-DD` (certain ones only, native date_order semantics); every other
+/// non-empty line lands in `notes`.
+/// Escapes a string for JSON per RFC 8259: backslash, double quote, and all control characters
+/// (U+0000–U+001F) including the short forms `\n`, `\r`, `\t`, `\b`, `\f`.
+priv fn json_str(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let n: u32 = c
+        if n == 92 { out.push("\\\\") }
+        else if n == 34 { out.push("\\\"") }
+        else if n == 10 { out.push("\\n") }
+        else if n == 13 { out.push("\\r") }
+        else if n == 9 { out.push("\\t") }
+        else if n == 8 { out.push("\\b") }
+        else if n == 12 { out.push("\\f") }
+        else if n < 32 {
+            out.push("\\u")
+            out.push_byte(json_hex_digit((n >> 12) & 0xF))
+            out.push_byte(json_hex_digit((n >> 8) & 0xF))
+            out.push_byte(json_hex_digit((n >> 4) & 0xF))
+            out.push_byte(json_hex_digit(n & 0xF))
+        }
+        else { out.push_char(c) }
+    }
+    out
+}
+
+priv fn json_hex_digit(n: u32) -> u8 {
+    "0123456789abcdef".byte(n.to_u64())
+}
+
+/// What an export can honestly say about where a draft came from, and how much of it the source
+/// backs, as opposed to what the draft says.
+///
+/// The point is to let a reader tell a model's words from the document's. `drafted_by` is carried
+/// only when the store recorded it, so an unknown model stays unknown rather than being guessed
+/// from a default. The `checks` counts come from the same `evidence_for` the review view uses, so
+/// the file cannot disagree with what the app showed. No request ids, prompts, paths or provider
+/// bodies are carried: they say nothing about the draft and do not belong in a file the reader may
+/// forward. There is deliberately no `mock` flag — this build's providers are the live interfaces,
+/// and fixtures exist only inside the tests, so nothing here could truthfully report one.
+pub struct Provenance {
+    /// The model the store named as the writer, or `None` when it was not recorded.
+    pub drafted_by: Option<str>,
+    /// The language this draft is shown in, when a translation was chosen. The store keeps no
+    /// separate record of the document's own language, so this is never labelled as that.
+    pub shown_language: Option<str>,
+    /// Whether a source document was kept at all, so "checked against the source" cannot be read
+    /// as a claim about a document that was never there, and how many passages it was divided into.
+    pub has_source: bool,
+    pub source_segments: u64,
+    /// How many action lines this draft has, and how many of them the source supports.
+    pub actions: u64,
+    pub relevant: u64,
+    pub facts_verified: u64,
+    /// Money amounts and references named by the draft, and how many appear verbatim in the source.
+    pub amounts: u64,
+    pub amounts_verified: u64,
+    pub references: u64,
+    pub references_verified: u64,
+    /// Whether the approval's journal binding exists. A legacy approval made before the journal
+    /// was introduced has no binding to check, so the export cannot claim the snapshot was
+    /// hash-verified — it says so rather than implying equivalence.
+    pub journal_verified: bool,
+}
+
+/// The provenance block, as JSON. Absent facts are stated as absent (`null`), never as an empty
+/// string a reader could mistake for a value.
+priv fn provenance_json(made: Provenance) -> str {
+    let has_source = if made.has_source { "true" } else { "false" }
+    let journal = if made.journal_verified { "true" } else { "false" }
+    "{\"schema\":${EXPORT_SCHEMA},\"model\":${optional_json(made.drafted_by)},\"shown_language\":${optional_json(made.shown_language)},\"source\":{\"present\":$has_source,\"segments\":${made.source_segments}},\"checks\":{\"actions\":${made.actions},\"relevant\":${made.relevant},\"facts_verified\":${made.facts_verified},\"amounts\":${made.amounts},\"amounts_verified\":${made.amounts_verified},\"references\":${made.references},\"references_verified\":${made.references_verified}},\"journal_verified\":$journal}"
+}
+
+/// The provenance facts for one draft, computed from the exact content being exported — the shown
+/// title and body, which is the translation when one was chosen, not `draft_body`. Computing the
+/// counts against the original while exporting the translation would make an original-language word
+/// overlap read as proof of the translation's accuracy, which it is not. `journal_verified` is
+/// `false` when no journal entry exists (a legacy approval), so the export cannot claim the
+/// snapshot was hash-verified without the binding that does it.
+pub fn provenance_of(item: Item, title: str, body: str, journal_verified: bool) -> Provenance {
+    let extract = match item.doc_extract {
+        .Some(text) => text.clone()
+        .None => "".clone()
+    }
+    let present = !extract.trim().is_empty()
+    let segments = source_segments(extract)
+    let found = evidence_for(body, extract)
+    let actions = found.len()
+    let relevant: u64 = 0
+    let facts_verified: u64 = 0
+    let amounts: u64 = 0
+    let amounts_verified: u64 = 0
+    let references: u64 = 0
+    let references_verified: u64 = 0
+    for action in found {
+        if action.relevant { relevant += 1 }
+        if action.facts_verified { facts_verified += 1 }
+        let pairs = min_pair(action.amounts.len(), action.amounts_verified.len())
+        for i in 0..pairs {
+            amounts += 1
+            if action.amounts_verified[i] { amounts_verified += 1 }
+        }
+        for identifier in action.identifiers {
+            references += 1
+            if extract.contains(identifier) { references_verified += 1 }
+        }
+    }
+    Provenance {
+        drafted_by: item.drafted_by.clone(),
+        // The language the draft is *shown* in, when a translation was chosen. The store keeps no
+        // separate language for the document itself, so calling it that would claim knowledge it
+        // does not have.
+        shown_language: match item.translation { .Some(t) => .Some(t.lang.clone()), .None => .None },
+        has_source: present,
+        source_segments: segments.len(),
+        actions,
+        relevant,
+        facts_verified,
+        amounts,
+        amounts_verified,
+        references,
+        references_verified,
+        journal_verified,
+    }
+}
+
+/// The shorter of two lengths, so a pair of lists is walked without stepping past either.
+priv fn min_pair(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn optional_json(given: Option<str>) -> str {
+    match given {
+        .Some(text) => "\"${json_str(text)}\""
+        .None => "null".clone()
+    }
+}
+
+/// The whole approved draft as schema-version 2 JSON. `actions` carry a `date` only when the source
+/// states one certainly (the shared `date_read` model); an uncertain action keeps its words and
+/// says why in `date_note`, and an undated action carries no date at all. Every word the document
+/// wrote is preserved, so a reader can always check the export against the source. `provenance`
+/// says where the words came from; it is `None` only for a caller that has no such facts, which a
+/// real export never is.
+pub fn json_for(title: str, body: str, provenance: Option<Provenance>) -> str {
+    let made: u64 = 0
+    let out: str = "{\"schema\":${EXPORT_SCHEMA},\"title\":\"${json_str(title)}\",\"actions\":["
+    for line in body.split("\n") {
+        let clean = line.trim()
+        if clean.is_empty() { continue }
+        let skip = marker_len(clean)
+        if skip == 0 { continue }
+        let text = clean[skip..clean.len()].clone()
+        let read = read_date(text)
+        let what = json_str(text)
+        let entry = if read_is_certain(read) {
+            "{\"date\":\"${date_iso(read)}\",\"what\":\"${what}\"}"
+        } else if read.stance is .Plain {
+            "{\"what\":\"${what}\"}"
+        } else {
+            "{\"what\":\"${what}\",\"date_note\":\"${json_str(stance_note(read.stance))}\"}"
+        }
+        let comma = if made > 0 { "," } else { "" }
+        out = "${out}${comma}${entry}"
+        made = made + 1
+    }
+    out = "${out}],\"notes\":["
+    let noted: u64 = 0
+    for line in body.split("\n") {
+        let clean = line.trim()
+        if clean.is_empty() { continue }
+        if marker_len(clean) != 0 { continue }
+        let comma = if noted > 0 { "," } else { "" }
+        out = "${out}${comma}\"${json_str(clean)}\""
+        noted = noted + 1
+    }
+    out = "${out}]"
+    if provenance is .Some(facts) { out = "${out},\"provenance\":${provenance_json(facts)}" }
+    "${out}}"
+}

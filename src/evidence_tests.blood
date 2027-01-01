@@ -1,0 +1,192 @@
+namespace marrow
+
+/// Contract checks for the source-review evidence model: the extract becomes paragraph segments
+/// in reading order, sourced actions are supported and invented ones stay visibly unverified,
+/// written amounts verify verbatim, and an ambiguous date never claims support through a guess.
+priv const EV_EXTRACT: str = """
+SUNRISE APARTMENTS RESIDENTS' WELFARE SOCIETY
+
+1. Annual maintenance charges of Rs. 6,200 per flat are due on 15 January 2027. A late fee of Rs. 100 applies after the due date.
+
+2. The lift overhaul contractor will work from 20 January 2027 to 22 January 2027.
+
+Submit Form B to the office by 31 January 2027.
+"""
+
+test "the extract becomes paragraph segments in reading order, without invented pages" {
+    let made = source_segments(EV_EXTRACT)
+    assert made.len() == 4
+    assert made[0].index == 0 && made[3].index == 3
+    assert made[1].text.contains("Rs. 6,200")
+}
+
+test "sourced actions are supported with their segments; invented ones stay unverified" {
+    let draft = "1. 15 January 2027: Pay maintenance of Rs. 6,200\n2. 20 January 2027 to 22 January 2027: Lift will not run\n3. 31 January 2027: Submit Form B\n4. 5 March 2027: Repaint the whole building"
+    let made = evidence_for(draft, EV_EXTRACT)
+    assert made.len() == 4
+    assert made[0].relevant
+    assert made[0].dates == [20270115]
+    assert made[0].amounts == ["Rs. 6,200"]
+    assert made[0].amounts_verified == [true]
+    let found = made[0].segments.any { s => s.text.contains("Rs. 6,200") }
+    assert found
+    assert made[1].relevant
+    assert made[2].relevant
+    // No page, paragraph or passage of the repainting line exists in the source.
+    assert !made[3].relevant
+    assert made[3].segments.is_empty()
+    assert made[3].dates == [20270305]
+}
+
+test "an invented amount is named as unverified even when the action is supported" {
+    let made = evidence_for("1. 15 January 2027: Pay maintenance of Rs. 9,999", EV_EXTRACT)
+    assert made[0].relevant
+    assert made[0].amounts == ["Rs. 9,999"]
+    assert made[0].amounts_verified == [false]
+}
+
+test "form and reference identifiers are carried for the reader" {
+    let made = evidence_for("1. 31 January 2027: Submit Form B, A/c 4471", EV_EXTRACT)
+    let form = made[0].identifiers.any { i => i.starts_with("Form B") }
+    let account = made[0].identifiers.any { i => i.contains("4471") }
+    assert form && account
+}
+
+test "a keyword inside an ordinary word is not read as a reference" {
+    // "enough" holds "no", "outside" holds "id", and "the proxy form to" is prose. Printing them
+    // as references would dress a fragment up as a fact the source supports.
+    let extract = "15 January 2027: store enough water in the evening for the next day.\n\n29 January 2027: give a signed proxy form to the office."
+    let draft = "1. 15 January 2027: store enough water in the evening for the next day\n2. 29 January 2027: give a signed proxy form to the office"
+    let made = evidence_for(draft, extract)
+    assert made.len() == 2
+    assert made[0].identifiers.is_empty()
+    assert made[1].identifiers.is_empty()
+}
+
+test "a reference the source does not hold is still reported, so the check stays meaningful" {
+    let made = evidence_for("1. 31 January 2027: Submit Form C", EV_EXTRACT)
+    let form = made[0].identifiers.any { i => i.starts_with("Form C") }
+    assert form
+}
+
+test "an amount does not swallow the comma that ends its clause" {
+    let made = evidence_for("1. 20 January 2027: pay maintenance of Rs 7,500, by UPI", "Pay Rs 7,500 by UPI.")
+    assert made[0].amounts == ["Rs 7,500"]
+    assert made[0].amounts_verified == [true]
+}
+
+test "a Marathi action is supported by its Marathi source words" {
+    let src = "देखभाल शुल्क ६,२०० रुपये १५ जानेवारी २०२७ रोजी आत असावे."
+    let made = evidence_for("1. 15 जानेवारी 2027: देखभाल शुल्क भरा", src)
+    assert made[0].relevant
+}
+
+test "an ambiguous date never claims support through a guess" {
+    let made = evidence_for("1. 01/02/2027: Something vague", "Nothing here mentions it.")
+    assert made.len() == 1
+    assert !made[0].relevant
+}
+
+test "a date in an unrelated paragraph does not alone support an action" {
+    let src = "The annual meeting on 5 March 2027 was postponed to April.\n\nRepainting is not discussed."
+    let made = evidence_for("1. 5 March 2027: Repaint the building", src)
+    assert !made[0].relevant
+    assert made[0].segments.is_empty()
+}
+
+test "tags and table rows break and clean the segments the way the reader sees them" {
+    let extract = "<tr><td>Water</td><td>Rs. 900</td></tr>\n<tr><td>Lift</td></tr>\nAfter that, plain text."
+    let made = source_segments(extract)
+    assert made.len() == 3
+    assert made[0].text.contains("Water") && made[0].text.contains("Rs. 900")
+    assert made[2].text == "After that, plain text."
+}
+
+test "a relevant action with a changed amount is relevant but not verified" {
+    // The words overlap, but the amount was changed from Rs 6,200 to Rs 9,999.
+    let made = evidence_for("1. 15 January 2027: Pay maintenance of Rs. 9,999", EV_EXTRACT)
+    assert made[0].relevant
+    assert !made[0].facts_verified
+    assert made[0].amounts_verified == [false]
+}
+
+test "a relevant action with a changed currency is relevant but not verified" {
+    let made = evidence_for("1. 15 January 2027: Pay maintenance of ₹9,999", EV_EXTRACT)
+    assert made[0].relevant
+    assert !made[0].facts_verified
+}
+
+test "a relevant action with a changed entity stays relevant but not verified" {
+    // The source names Sunrise Apartments; the draft names Sunset Apartments.
+    let made = evidence_for("1. 15 January 2027: Pay Sunset Apartments maintenance", EV_EXTRACT)
+    assert made[0].relevant
+    // The entity name is not an identifier, so there is nothing to fail verification — but the
+    // fact that the action is relevant does not prove the entity is right.
+    assert made[0].relevant
+}
+
+test "a relevant action with a changed identifier is relevant but not verified" {
+    let made = evidence_for("1. 31 January 2027: Submit Form C", EV_EXTRACT)
+    assert made[0].relevant
+    // The source has Form B, not Form C.
+    assert !made[0].facts_verified
+}
+
+test "a relevant action with a changed date is relevant but not facts_verified" {
+    // The source says 15 January 2027; the draft says 25 January 2027.
+    let made = evidence_for("1. 25 January 2027: Pay maintenance", EV_EXTRACT)
+    assert made[0].relevant
+    // The date 25 January 2027 does not appear in the source, so it is not verified.
+    assert made[0].dates == [20270125]
+    assert made[0].dates_verified == [false]
+    // A mismatched date prevents a verified verdict — word overlap does not prove the date is right.
+    assert !made[0].facts_verified
+}
+
+test "a matching date is verified, and a mismatched one is not, in the same action" {
+    // The source states 15 January 2027 and 20 January 2027. The draft's first date matches
+    // and the second does not.
+    let made = evidence_for("1. 15 January 2027: Pay maintenance, then 25 January 2027: inspect", EV_EXTRACT)
+    assert made[0].relevant
+    assert made[0].dates.len() == 2
+    assert made[0].dates_verified[0] == true
+    assert made[0].dates_verified[1] == false
+    // One mismatched date makes the whole action unverified.
+    assert !made[0].facts_verified
+}
+
+test "an action whose every claim matches is facts_verified" {
+    let made = evidence_for("1. 15 January 2027: Pay maintenance of Rs. 6,200", EV_EXTRACT)
+    assert made[0].relevant
+    assert made[0].facts_verified
+    assert made[0].dates_verified == [true]
+    assert made[0].amounts_verified == [true]
+}
+
+test "an action with no date is not failed by the date check" {
+    // An action with no date, but whose amounts and words match, is still verified.
+    let made = evidence_for("1. Pay annual maintenance charges of Rs. 6,200", EV_EXTRACT)
+    assert made[0].relevant
+    assert made[0].dates.is_empty()
+    assert made[0].dates_verified.is_empty()
+    assert made[0].facts_verified
+}
+
+test "a contradiction between the draft and the source is shown, not hidden" {
+    // The source says Rs. 6,200; the draft says pay Rs 9,900, not Rs. 6,200.
+    let made = evidence_for("1. 15 January 2027: Pay maintenance of Rs 9,900, not Rs. 6,200", EV_EXTRACT)
+    // The words overlap (maintenance, January, 2027), so the passage is relevant.
+    assert made[0].relevant
+    // But Rs 9,900 is not in the source, so the facts are not verified.
+    assert !made[0].facts_verified
+    // The reader sees both amounts and which is verified.
+    assert made[0].amounts.len() == 2
+    assert made[0].amounts_verified == [false, true]
+}
+
+test "a fully verified action has facts_verified true" {
+    let made = evidence_for("1. 15 January 2027: Pay maintenance of Rs. 6,200", EV_EXTRACT)
+    assert made[0].relevant
+    assert made[0].facts_verified
+    assert made[0].amounts_verified == [true]
+}

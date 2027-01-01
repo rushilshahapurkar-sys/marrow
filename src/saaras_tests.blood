@@ -31,7 +31,7 @@ priv fn listen_with(status: u16, reply: str, last: str) -> (Result<str, AppError
         http.ClientStubCtrl.on_post("/speech-to-text/job/v1/upload-files", 200, r#"{"upload_urls":{"recording":{"file_url":"https://files.example/up"}}}"#)
         http.ClientStubCtrl.on_put("/up", 201, "")
         http.ClientStubCtrl.on_post("/speech-to-text/job/v1/$BATCH_ID/start", 200, "{}")
-        let got: Result<str, AppError> = provide { BatchClock(last) } {
+        let got: Result<str, AppError> = provide { BatchClock(last), ConsentOn, LooseBudget } {
             try run_transcription("test-key", b"sound", "audio/mp4")
         }
         (move got, http.ClientStubCtrl.requests())

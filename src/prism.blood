@@ -17,7 +17,7 @@ pub shareable service Prism {
     fn triage(facts: FileFacts) -> Verdict fails { AppError };
 }
 
-pub layer PrismLive(key: str): Prism needs { http.Client } {
+pub layer PrismLive(key: str): Prism needs { http.Client, Consent, Budget } {
     fn triage(facts: FileFacts) -> Verdict fails { AppError } {
         decode_verdict(send_for_text(json_post(key, DECISION_URL, triage_request(facts)?)?)?)?
     }
@@ -28,11 +28,18 @@ pub const AUTO_MIN: f64 = 0.9
 /// The most chance that it carries a deadline, a payment or a request that an unasked move may have.
 priv const MATTERS_MAX: f64 = 0.2
 priv const IGNORE_MIN: f64 = 0.9
+/// How far the three route odds may drift from summing to one and still be a distribution.
+priv const SUM_TOLERANCE: f64 = 0.02
+/// How far a sure answer must lead the runner-up before Marrow acts without asking.
+priv const MARGIN: f64 = 0.2
 
-/// Anything that isn't clearly a chore or clearly noise goes to the person.
+/// Anything that isn't clearly a chore or clearly noise goes to the person. Three odds that don't
+/// add up to one are not a distribution, so they never move a file either; they go to the person.
 pub fn gate(v: Verdict) -> Route {
-    if v.chore >= AUTO_MIN && v.matters <= MATTERS_MAX { return .Auto }
-    if v.ignore >= IGNORE_MIN && v.matters <= MATTERS_MAX { return .Snooze }
+    let drift = v.chore + v.review + v.ignore - 1.0
+    if drift > SUM_TOLERANCE || drift < 0.0 - SUM_TOLERANCE { return .Review }
+    if v.chore >= AUTO_MIN && v.matters <= MATTERS_MAX && v.chore - v.review >= MARGIN { return .Auto }
+    if v.ignore >= IGNORE_MIN && v.matters <= MATTERS_MAX && v.ignore - v.chore >= MARGIN { return .Snooze }
     .Review
 }
 
